@@ -1,0 +1,472 @@
+# Egg timer: Home Assistant side (HA package)
+# Recovered from a Jan 2026 HA backup; this is how the egg timer worked end to end.
+#
+# The device and HA keep the countdown in sync over MQTT. Note that ../egg_timer_proto.ino is the
+# standalone (offline) prototype; the MQTT build was never fully merged into it. The protocol:
+#   HA dashboard buttons -> egg_timer/command (START/STOP/RESET/ADD30/SUB30) -> device
+#   device knob/buttons  -> egg_timer/state   (same verbs)                     -> HA mirrors it
+# HA counts down once per second while RUNNING, shows mm:ss + a progress bar (template sensors),
+# and when it hits 0 pushes a phone notification to whoever toggled "Notify <person>".
+#
+# Install: put this file in /config/packages/ and add `homeassistant: packages: !include_dir_named packages`.
+input_number:
+  timer_remaining:
+    name: Timer Remaining
+    min: 0
+    max: 7200
+    step: 1
+    unit_of_measurement: s
+    mode: box
+  timer_total:
+    name: Timer Total
+    min: 0
+    max: 7200
+    step: 1
+    unit_of_measurement: s
+    mode: box
+input_text:
+  timer_state:
+    name: Timer State
+    initial: RESET
+input_button:
+  timer_start:
+    name: Timer Start
+  timer_stop:
+    name: Timer Stop
+  timer_reset:
+    name: Timer Reset
+  timer_add_30s:
+    name: Timer +30s
+  timer_sub_30s:
+    name: Timer -30s
+input_boolean:
+  timer_dylan:
+    name: Notify Dylan
+    icon: mdi:bell-ring
+  timer_roommate_1:
+    name: Notify Roommate 1
+    icon: mdi:bell-ring
+  timer_roommate_2:
+    name: Notify Roommate 2
+    icon: mdi:bell-ring
+template:
+- sensor:
+  - name: Timer Progress
+    unique_id: timer_progress
+    unit_of_measurement: '%'
+    icon: mdi:percent
+    state: '{% set total_pre = states(''input_number.timer_total'') | int %} {% set total = (1 if total_pre == 0 else total_pre)
+      | float %} {% set remaining_pre = states(''input_number.timer_remaining'') | int %} {% set remaining = (1 if total_pre
+      == 0 else remaining_pre) | float %}
+
+      {{ 100 - (((remaining / total) * 100) | int) }}
+
+      '
+- sensor:
+  - name: Timer Format
+    unique_id: timer_format
+    icon: mdi:clock
+    state: '{% set hours = (states(''input_number.timer_remaining'') | int / 3600) | int %} {% set minutes = ((states(''input_number.timer_remaining'')
+      | int / 60) % 60) | int %} {% set seconds = (states(''input_number.timer_remaining'') | int % 60) %}
+
+      {{ hours|string ~ ":" if hours > 0 else "" }}{{ "0" ~ minutes|string if hours > 0 and minutes < 10 else minutes }}:{{
+      "0" ~ seconds|string if seconds < 10 else seconds }}'
+script:
+  timer_notifications:
+    sequence:
+    - if:
+      - condition: state
+        entity_id: input_boolean.timer_dylan
+        state:
+        - 'on'
+      then:
+      - action: notify.mobile_app_dylans_phone
+        metadata: {}
+        data:
+          message: Timer is Done!
+          title: Timer
+    - if:
+      - condition: state
+        state:
+        - 'on'
+        entity_id: input_boolean.timer_roommate_1
+      then:
+      - action: notify.mobile_app_roommate_1
+        metadata: {}
+        data:
+          message: Timer is Done!
+          title: Timer
+    - if:
+      - condition: state
+        state:
+        - 'on'
+        entity_id: input_boolean.timer_roommate_2
+      then:
+      - action: notify.mobile_app_roommate_2
+        metadata: {}
+        data:
+          message: Timer is Done!
+          title: Timer
+    alias: Timer Notifications
+automation:
+- id: egg_timer_timer_start_button
+  alias: Timer Start Button
+  triggers:
+  - trigger: state
+    entity_id:
+    - input_button.timer_start
+    to: null
+  conditions:
+  - condition: not
+    conditions:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - RUNNING
+    - condition: numeric_state
+      entity_id: input_number.timer_remaining
+      below: 1
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: RUNNING
+    target:
+      entity_id: input_text.timer_state
+  - action: mqtt.publish
+    metadata: {}
+    data:
+      evaluate_payload: false
+      qos: '1'
+      retain: false
+      topic: egg_timer/command
+      payload: START
+  mode: single
+- id: egg_timer_timer_stop_button
+  alias: Timer Stop Button
+  triggers:
+  - trigger: state
+    entity_id:
+    - input_button.timer_stop
+    to: null
+  conditions:
+  - condition: not
+    conditions:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - STOPPED
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: STOPPED
+    target:
+      entity_id: input_text.timer_state
+  - action: mqtt.publish
+    metadata: {}
+    data:
+      evaluate_payload: false
+      qos: '1'
+      retain: false
+      topic: egg_timer/command
+      payload: STOP
+  mode: single
+- id: egg_timer_timer_reset_button
+  alias: Timer Reset Button
+  triggers:
+  - trigger: state
+    entity_id:
+    - input_button.timer_reset
+    to: null
+  conditions:
+  - condition: not
+    conditions:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - RESET
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: RESET
+    target:
+      entity_id: input_text.timer_state
+  - action: mqtt.publish
+    metadata: {}
+    data:
+      evaluate_payload: false
+      qos: '1'
+      retain: false
+      topic: egg_timer/command
+      payload: RESET
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: 0
+    target:
+      entity_id:
+      - input_number.timer_remaining
+      - input_number.timer_total
+  mode: single
+- id: egg_timer_timer_add_30s_button
+  alias: Timer Add 30s Button
+  triggers:
+  - trigger: state
+    entity_id:
+    - input_button.timer_add_30s
+    to: null
+  conditions: []
+  actions:
+  - action: mqtt.publish
+    metadata: {}
+    data:
+      evaluate_payload: false
+      qos: '2'
+      retain: false
+      topic: egg_timer/command
+      payload: ADD30
+  - target:
+      entity_id: input_number.timer_total
+    data:
+      value: '{{ states(''input_number.timer_total'') | int + 30 }}'
+    action: input_number.set_value
+  - target:
+      entity_id: input_number.timer_remaining
+    data:
+      value: '{{ states(''input_number.timer_remaining'') | int + 30 }}'
+    action: input_number.set_value
+  - if:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - RESET
+    then:
+    - action: input_text.set_value
+      metadata: {}
+      data:
+        value: STOPPED
+      target:
+        entity_id: input_text.timer_state
+  mode: single
+- id: egg_timer_timer_sub_30s_button
+  alias: Timer Sub 30s Button
+  triggers:
+  - trigger: state
+    entity_id:
+    - input_button.timer_sub_30s
+    to: null
+  conditions:
+  - condition: numeric_state
+    entity_id: input_number.timer_remaining
+    above: 29
+  actions:
+  - action: mqtt.publish
+    metadata: {}
+    data:
+      evaluate_payload: false
+      qos: '2'
+      retain: false
+      topic: egg_timer/command
+      payload: SUB30
+  - target:
+      entity_id: input_number.timer_total
+    data:
+      value: '{{ states(''input_number.timer_total'') | int - 30 }}'
+    action: input_number.set_value
+  - target:
+      entity_id: input_number.timer_remaining
+    data:
+      value: '{{ states(''input_number.timer_remaining'') | int - 30 }}'
+    action: input_number.set_value
+  mode: single
+- id: egg_timer_timer_decrease
+  alias: Timer Decrease
+  triggers:
+  - trigger: time_pattern
+    seconds: /1
+  conditions:
+  - condition: state
+    entity_id: input_text.timer_state
+    state:
+    - RUNNING
+  actions:
+  - action: input_number.decrement
+    metadata: {}
+    data: {}
+    target:
+      entity_id: input_number.timer_remaining
+  mode: single
+- id: egg_timer_timer_finished
+  alias: Timer Finished
+  triggers:
+  - trigger: numeric_state
+    entity_id:
+    - input_number.timer_remaining
+    below: 1
+  conditions:
+  - condition: state
+    entity_id: input_text.timer_state
+    state:
+    - RUNNING
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: STOPPED
+    target:
+      entity_id: input_text.timer_state
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: 0
+    target:
+      entity_id:
+      - input_number.timer_total
+      - input_number.timer_remaining
+  - action: script.turn_on
+    metadata: {}
+    data: {}
+    target:
+      entity_id: script.timer_notifications
+  - action: input_boolean.turn_off
+    metadata: {}
+    target:
+      entity_id:
+      - input_boolean.timer_roommate_1
+      - input_boolean.timer_dylan
+      - input_boolean.timer_roommate_2
+    data: {}
+  mode: single
+- id: egg_timer_timer_mqtt_start
+  alias: Timer MQTT Start
+  triggers:
+  - trigger: mqtt
+    topic: egg_timer/state
+    payload: START
+  conditions:
+  - condition: not
+    conditions:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - RUNNING
+    - condition: numeric_state
+      entity_id: input_number.timer_remaining
+      below: 1
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: RUNNING
+    target:
+      entity_id: input_text.timer_state
+  mode: single
+- id: egg_timer_timer_mqtt_stop
+  alias: Timer MQTT Stop
+  triggers:
+  - trigger: mqtt
+    topic: egg_timer/state
+    payload: STOP
+  conditions:
+  - condition: not
+    conditions:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - STOPPED
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: STOP
+    target:
+      entity_id: input_text.timer_state
+  mode: single
+- id: egg_timer_timer_mqtt_reset
+  alias: Timer MQTT Reset
+  triggers:
+  - trigger: mqtt
+    topic: egg_timer/state
+    payload: RESET
+  conditions:
+  - condition: not
+    conditions:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - RESET
+  actions:
+  - action: input_text.set_value
+    metadata: {}
+    data:
+      value: RESET
+    target:
+      entity_id: input_text.timer_state
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: 0
+    target:
+      entity_id:
+      - input_number.timer_total
+      - input_number.timer_remaining
+  mode: single
+- id: egg_timer_timer_mqtt_add_30s
+  alias: Timer MQTT Add 30s
+  triggers:
+  - trigger: mqtt
+    topic: egg_timer/state
+    payload: ADD30
+  conditions: []
+  actions:
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: '{{ states(''input_number.timer_total'') | int + 30 }}'
+    target:
+      entity_id: input_number.timer_total
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: '{{ states(''input_number.timer_remaining'') | int + 30 }}'
+    target:
+      entity_id: input_number.timer_remaining
+  - if:
+    - condition: state
+      entity_id: input_text.timer_state
+      state:
+      - RESET
+    then:
+    - action: input_text.set_value
+      metadata: {}
+      data:
+        value: STOPPED
+      target:
+        entity_id: input_text.timer_state
+  mode: single
+- id: egg_timer_timer_mqtt_sub_30s
+  alias: Timer MQTT Sub 30s
+  triggers:
+  - trigger: mqtt
+    topic: egg_timer/state
+    payload: SUB30
+  conditions:
+  - condition: numeric_state
+    entity_id: input_number.timer_remaining
+    above: 29
+  actions:
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: '{{ states(''input_number.timer_total'') | int - 30 }}'
+    target:
+      entity_id: input_number.timer_total
+  - action: input_number.set_value
+    metadata: {}
+    data:
+      value: '{{ states(''input_number.timer_remaining'') | int - 30 }}'
+    target:
+      entity_id: input_number.timer_remaining
+  mode: single
