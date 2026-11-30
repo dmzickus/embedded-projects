@@ -121,10 +121,11 @@ DEVICES = {
     title="led_living_room_v2: wiring", mcu="ESP8266 (NodeMCU)",
     subtitle="Analog RGB strip as an MQTT light. Pins from the firmware.",
     parts=[
-     dict(name="RGB LED strip (color channels)", wires=[("D8 / GPIO15", "R", "pwm"), ("D7 / GPIO13", "G", "pwm"), ("D6 / GPIO12", "B", "pwm")],
-          note="driven straight from the GPIOs, on purpose"),
+     dict(name="Analog RGB strip (common anode)", wires=[("VIN (5V)", "+5V (via inline switch)", "5v"), ("D8 / GPIO15", "R", "pwm"),
+                                                       ("D7 / GPIO13", "G", "pwm"), ("D6 / GPIO12", "B", "pwm")],
+          note="GPIOs sink each color directly, on purpose"),
      dict(name="Status LED", wires=[("D4 / GPIO2", "onboard LED", "sig")]),
-    ], footer="Deliberate experiment: no MOSFETs or resistors between the pins and the strip. Strip power not shown."),
+    ], footer="Deliberate experiment: no MOSFETs or resistors between the pins and the strip. The switch also lets the pins float so the ESP will accept a flash."),
  "rtc-clock/rtcDimmable": dict(
     title="rtcDimmable (RTC clock): wiring", mcu="Arduino Mega 2560",
     subtitle="DS3231 real-time clock + 20x4 I2C LCD + three buttons. Pins from the firmware.",
