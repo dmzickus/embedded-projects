@@ -1,0 +1,42 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 960 402' width='960' height='402'>
+<rect width='960' height='402' fill='#ffffff'/>
+<text x='40' y='38' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='20' font-weight='700' fill='#111'>bathroom_mqtt_quicker_door: wiring</text>
+<text x='40' y='62' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' fill='#555'>Door reed switch + DHT11, MQTT to Home Assistant. Pins from the firmware.</text>
+<rect x='40' y='90' width='230' height='220' rx='10' fill='#1f2a37' stroke='#111'/>
+<text x='56' y='116' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='14' font-weight='700' fill='#fff'>ESP8266 (NodeMCU)</text>
+<circle cx='270' cy='142' r='4.5' fill='#f1c40f' stroke='#111'/>
+<text x='258' y='146' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' text-anchor='end' fill='#fff'>D3 / GPIO0</text>
+<circle cx='270' cy='168' r='4.5' fill='#f1c40f' stroke='#111'/>
+<text x='258' y='172' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' text-anchor='end' fill='#fff'>GND</text>
+<circle cx='270' cy='194' r='4.5' fill='#f1c40f' stroke='#111'/>
+<text x='258' y='198' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' text-anchor='end' fill='#fff'>D4 / GPIO2</text>
+<circle cx='270' cy='220' r='4.5' fill='#f1c40f' stroke='#111'/>
+<text x='258' y='224' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' text-anchor='end' fill='#fff'>3V3</text>
+<rect x='620' y='90' width='310' height='86' rx='8' fill='#f5f7fa' stroke='#333'/>
+<text x='634' y='112' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='13' font-weight='700' fill='#111'>Door reed switch</text>
+<circle cx='620' cy='136' r='4.5' fill='#1d6fb8' stroke='#111'/>
+<text x='632' y='140' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' fill='#222'>lead 1</text>
+<path d='M275,142 H310 V136 H615' fill='none' stroke='#1d6fb8' stroke-width='2.2' stroke-linejoin='round' opacity='0.9'/>
+<circle cx='620' cy='162' r='4.5' fill='#222222' stroke='#111'/>
+<text x='632' y='166' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' fill='#222'>lead 2</text>
+<path d='M275,168 H330 V162 H615' fill='none' stroke='#222222' stroke-width='2.2' stroke-linejoin='round' opacity='0.9'/>
+<text x='620' y='190' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='11' fill='#666'>INPUT_PULLUP: closed = LOW (door shut)</text>
+<rect x='620' y='198' width='310' height='112' rx='8' fill='#f5f7fa' stroke='#333'/>
+<text x='634' y='220' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='13' font-weight='700' fill='#111'>DHT11 temp/humidity</text>
+<circle cx='620' cy='244' r='4.5' fill='#1d6fb8' stroke='#111'/>
+<text x='632' y='248' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' fill='#222'>DATA</text>
+<path d='M275,194 H350 V244 H615' fill='none' stroke='#1d6fb8' stroke-width='2.2' stroke-linejoin='round' opacity='0.9'/>
+<circle cx='620' cy='270' r='4.5' fill='#d62828' stroke='#111'/>
+<text x='632' y='274' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' fill='#222'>VCC</text>
+<path d='M275,220 H370 V270 H615' fill='none' stroke='#d62828' stroke-width='2.2' stroke-linejoin='round' opacity='0.9'/>
+<circle cx='620' cy='296' r='4.5' fill='#222222' stroke='#111'/>
+<text x='632' y='300' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12.5' fill='#222'>GND</text>
+<path d='M275,168 H390 V296 H615' fill='none' stroke='#222222' stroke-width='2.2' stroke-linejoin='round' opacity='0.9'/>
+<line x1='40' y1='362' x2='62' y2='362' stroke='#d62828' stroke-width='3'/>
+<text x='68' y='366' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12' fill='#333'>3V3</text>
+<line x1='122' y1='362' x2='144' y2='362' stroke='#222222' stroke-width='3'/>
+<text x='150' y='366' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12' fill='#333'>GND</text>
+<line x1='204' y1='362' x2='226' y2='362' stroke='#1d6fb8' stroke-width='3'/>
+<text x='232' y='366' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12' fill='#333'>digital</text>
+<text x='40' y='386' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='11' fill='#666'>GPIO0/GPIO2 are boot-strap pins: the reed must not hold GPIO0 low at power-up.</text>
+</svg>
