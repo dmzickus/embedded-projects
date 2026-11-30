@@ -125,7 +125,7 @@ DEVICES = {
                                                        ("D7 / GPIO13", "G", "pwm"), ("D6 / GPIO12", "B", "pwm")],
           note="GPIOs sink each color directly, on purpose"),
      dict(name="Status LED", wires=[("D4 / GPIO2", "onboard LED", "sig")]),
-    ], footer="Deliberate experiment: no MOSFETs or resistors between the pins and the strip. The switch also lets the pins float so the ESP will accept a flash."),
+    ], footer="Deliberate test: no MOSFETs or resistors. The inline switch also frees the pins for flashing."),
  "rtc-clock/rtcDimmable": dict(
     title="rtcDimmable (RTC clock): wiring", mcu="Arduino Mega 2560",
     subtitle="DS3231 real-time clock + 20x4 I2C LCD + three buttons. Pins from the firmware.",
