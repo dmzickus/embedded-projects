@@ -2,7 +2,7 @@
 
 Microcontroller firmware I've written since 2024, mostly ESP32/ESP8266 devices for my apartment's Home Assistant setup, which talk MQTT to a Mosquitto broker.
 
-Each device in `smart-home/` has a `wiring.svg`: a pin-level diagram generated from the pin definitions in its firmware by [`tools/wiring.py`](tools/wiring.py).
+Each device in `smart-home/` (and the RTC clock) has a `wiring.svg`: a pin-level diagram generated from the pin definitions in its firmware by [`tools/wiring.py`](tools/wiring.py).
 
 Credentials never live in the code. Each networked sketch includes a gitignored `secrets.h`, so copy `secrets.example.h` to `secrets.h` before flashing.
 
@@ -10,7 +10,7 @@ Credentials never live in the code. Each networked sketch includes a gitignored 
 | Sketch | Board | What it does |
 |---|---|---|
 | [`dylan_light_knob`](smart-home/dylan_light_knob) ([wiring](smart-home/dylan_light_knob/wiring.svg)) | ESP32 | Rotary encoder, button and DHT11 that control a roommate's lights through HA. v2 adds non-blocking reconnects, last-will availability, debounced and coalesced encoder input, and OTA two ways: an HA `update` entity over MQTT/HTTP, and ArduinoOTA. Uses MQTT discovery. |
-| [`led_living_room_v2`](smart-home/led_living_room_v2) | ESP8266 | Living room RGB strip as an MQTT light: on/off, brightness, color, availability, mDNS and ArduinoOTA |
+| [`led_living_room_v2`](smart-home/led_living_room_v2) ([wiring](smart-home/led_living_room_v2/wiring.svg)) | ESP8266 | Living room RGB strip as an MQTT light: on/off, brightness, color, availability, mDNS and ArduinoOTA |
 | [`bathroom_mqtt_quicker_door`](smart-home/bathroom_mqtt_quicker_door) ([wiring](smart-home/bathroom_mqtt_quicker_door/wiring.svg)) | ESP8266 | Bathroom door reed switch plus DHT temp and humidity, with fast door-state reporting |
 | [`alarm_panel`](smart-home/alarm_panel) ([wiring](smart-home/alarm_panel/wiring.svg)) | ESP32 | Door alarm: a 16-key keypad read on one analog pin through a resistor ladder, a reed switch, status LEDs, a buzzer, and an arm/disarm PIN with an entry delay |
 | [`egg_timer_proto`](smart-home/egg_timer_proto) ([wiring](smart-home/egg_timer_proto/wiring.svg)) | ESP32 | Rotary-encoder egg timer with an I²C LCD. [`home-assistant/`](smart-home/egg_timer_proto/home-assistant) has the HA package for the networked version: dashboard controls, an MQTT-synced countdown, and per-roommate phone alerts. An OLED animation version is in `iterations/`. |
@@ -19,7 +19,7 @@ Credentials never live in the code. Each networked sketch includes a gitignored 
 [`smart-home/iterations/`](smart-home/iterations) holds earlier versions of the devices above (LED strip, bathroom sensor, rotary light, alarm), kept to show how they evolved.
 
 ## rtc-clock/
-An over-engineered DS3231 clock, built up through several versions: multiple screens, time-since counters, and LDR-based auto dimming. `rtcDimmable` is the latest.
+An over-engineered DS3231 clock, built up through several versions: multiple screens, time-since counters, and LDR-based auto dimming. `rtcDimmable` is the latest ([wiring](rtc-clock/rtcDimmable/wiring.svg), Arduino Mega).
 
 ## games/
 `spike_and_dude`: a tiny side-scrolling jump game on a character LCD, plus a joystick controller test.
