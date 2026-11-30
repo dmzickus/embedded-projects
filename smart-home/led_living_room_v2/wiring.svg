@@ -40,5 +40,5 @@
 <text x='174' y='366' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12' fill='#333'>digital</text>
 <line x1='260' y1='362' x2='282' y2='362' stroke='#8338ec' stroke-width='3'/>
 <text x='288' y='366' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='12' fill='#333'>PWM</text>
-<text x='40' y='386' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='11' fill='#666'>Deliberate experiment: no MOSFETs or resistors between the pins and the strip. The switch also lets the pins float so the ESP will accept a flash.</text>
+<text x='40' y='386' font-family='ui-monospace,SFMono-Regular,Menlo,Consolas,monospace' font-size='11' fill='#666'>Deliberate test: no MOSFETs or resistors. The inline switch also frees the pins for flashing.</text>
 </svg>
