@@ -1,0 +1,4 @@
+secrets.h
+secrets.py
+build/
+*.bin
