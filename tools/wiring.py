@@ -116,6 +116,25 @@ DEVICES = {
           note="ESP32 default I2C pins"),
      dict(name="Passive buzzer", wires=[("GPIO33", "+", "pwm"), ("GND", "-", "gnd")]),
     ], footer="Heads-up: GPIO12 is a boot-strap pin. A KY-040's on-board pull-up holds it HIGH at reset, which can stop some ESP32s booting."),
+
+ "smart-home/led_living_room_v2": dict(
+    title="led_living_room_v2: wiring", mcu="ESP8266 (NodeMCU)",
+    subtitle="Analog RGB strip as an MQTT light. Pins from the firmware.",
+    parts=[
+     dict(name="RGB LED strip (color channels)", wires=[("D8 / GPIO15", "R", "pwm"), ("D7 / GPIO13", "G", "pwm"), ("D6 / GPIO12", "B", "pwm")],
+          note="driven straight from the GPIOs, on purpose"),
+     dict(name="Status LED", wires=[("D4 / GPIO2", "onboard LED", "sig")]),
+    ], footer="Deliberate experiment: no MOSFETs or resistors between the pins and the strip. Strip power not shown."),
+ "rtc-clock/rtcDimmable": dict(
+    title="rtcDimmable (RTC clock): wiring", mcu="Arduino Mega 2560",
+    subtitle="DS3231 real-time clock + 20x4 I2C LCD + three buttons. Pins from the firmware.",
+    parts=[
+     dict(name="DS3231 RTC module", wires=[("D20 / SDA", "SDA", "i2c"), ("D21 / SCL", "SCL", "i2c"), ("5V", "VCC", "5v"), ("GND", "GND", "gnd")]),
+     dict(name="20x4 LCD + I2C backpack (0x27)", wires=[("D20 / SDA", "SDA", "i2c"), ("D21 / SCL", "SCL", "i2c"), ("5V", "VCC", "5v"), ("GND", "GND", "gnd")],
+          note="shares the I2C bus with the RTC"),
+     dict(name="Buttons (other leg to GND)", wires=[("D2", "mode / screen", "sig"), ("D3", "increment", "sig"), ("D4", "decrement", "sig")],
+          note="INPUT_PULLUP: pressed = LOW"),
+    ], footer="The LDR auto-dimming (A0 -> PWM 9) is commented out in this version."),
 }
 
 if __name__ == "__main__":
