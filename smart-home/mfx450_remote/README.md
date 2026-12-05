@@ -4,7 +4,7 @@ ESPHome firmware that lets Home Assistant control a **Magnavox MFX 450** surroun
 
 Write-up: [The $50 Thrift-Store Surround System](https://dylanzickus.com/thrift-surround/)
 
-**Status: in progress (Dec 2026).** Volume, mute and standby work from HA. Waking it and selecting a source from the ESP don't work yet (see below).
+**Status: working (Dec 2026).** Power, wake, TV/CD source, mute and absolute volume all work from Home Assistant. It's wired into Music Assistant as the power and volume control of the "Living Room Speakers" AirPlay player.
 
 ## How it works
 
@@ -13,10 +13,10 @@ Instead of an IR LED, the ESP32 is wired straight into the receiver's IR receive
 | ESP32 | Receiver front board |
 |---|---|
 | GPIO18 → 1 kΩ | 7403 (GP1U28X IR receiver) pin 1, signal out |
+| GPIO19 → 1 kΩ | 7403 pin 1 too: sniffer, reads the same line |
 | GND | 7403 pin 3, ground |
-| GPIO19 (jumper to GPIO18) | sniffer, reads the same line |
 
-GPIO18 is open-drain and only ever pulls the line low; the 1 kΩ limits current against the receiver's 5 V pull-up. The ESP32 is powered from USB, not from the receiver.
+GPIO18 is open-drain and only ever pulls the line low; the 1 kΩ limits current against the receiver's 5 V pull-up. The ESP32 is powered from USB, not from the receiver. With both pins on pin 1, the sniffer sees the real IR module *and* the ESP's own frames.
 
 ## RC-5 codes (found with a Flipper Zero)
 
@@ -28,17 +28,41 @@ GPIO18 is open-drain and only ever pulls the line low; the 1 kΩ limits current 
 | Select TV input (also wakes it) | 0 | 63 |
 | Select CD input (also wakes it) | 20 | 63 |
 
-Volume runs 0-50. The receiver gives no feedback, so the ESP tracks volume itself; **Resync Volume** steps to 0 and back up to the slider value.
+## What the receiver actually wants
+
+Getting from "volume works" to "everything works" was mostly learning how this receiver reads its remote:
+
+- **Toggle bit.** Every new press flips RC-5's toggle bit; repeated frames with the same toggle mean the button is held. The firmware does the same, so back-to-back presses are never mistaken for a hold.
+- **Source and power keys must be held.** The receiver ignores fewer than 5 frames (~0.5 s) of TV/CD select, so a short burst did nothing. 7 frames (Repeat Frames) works every time, from standby or on.
+- **Fast taps get dropped.** Separate taps faster than about one every 0.4 s lose the odd press, and a burst of extra presses at volume 0 made the next ones flaky. The Flipper does the same if you tap it fast. The frames themselves were fine: the sniffer counted 546/546 clean decodes on the wire during a run that lost steps.
+- **Holds are exact.** Holding volume moves 1 step on the first frame, waits ~0.5 s, then 1 step per frame: `steps = frames - 4`. Verified at 2, 3, 6 and 16 steps.
+
+So every volume change is **one press**: a single tap for 1 step, a hold of `N + 4` frames for N steps. A 15-step change takes about 2 s.
+
+## Volume tracking
+
+The receiver gives no feedback, so the ESP tracks volume (0-50) itself and re-anchors it:
+
+- **Resync** holds Volume Down for 56 frames (always reaches 0), waits 3 s, then holds back up to the tracked value.
+- A resync runs automatically whenever the ESP **wakes** the receiver (Power on from standby, or Source while off). Power on while already on only re-selects TV.
+- Setting **Volume 0** is always exact (same long hold down).
 
 ## Home Assistant entities
 
-Power switch, Volume slider, Volume Up/Down and Mute buttons, Source select (TV/CD), Resync Volume, two tuning numbers (Step Gap, Repeat Frames), and two diagnostic text sensors (Last RC5, Last Raw) from the sniffer. Two HA actions, `send_rc5` and `send_rc5_toggle`, send arbitrary codes for testing.
+| Entity | What it does |
+|---|---|
+| Power (switch) | Wake on TV + resync / standby. State survives ESP reboots without sending anything at boot |
+| Volume (0-50), Volume Percent (0-100) | Absolute volume. Percent mirrors Volume ×2 for Music Assistant |
+| Source (TV/CD) | Input select; also wakes it |
+| Volume Up / Down, Mute, Resync Volume | Buttons |
+| Step Gap, Hold Offset, Repeat Frames | Tuning (300 ms, 4, 7) |
+| Last RC5, Last Raw, Frames Sent / Seen / Decoded, Reset Counters | Sniffer diagnostics |
 
-## Open problems
+HA actions: `send_rc5` (addr, cmd, frames) sends one press or hold, `send_rc5_toggle` sets the toggle bit explicitly, `hold_line_low` holds the line low ~10 s for a multimeter check.
 
-- **Source select from the ESP is ignored.** The same codes work from the Flipper, and volume/mute/standby work from the ESP. Tried 1-3 repeated frames, both toggle-bit values and the extended field bit. Next step: capture the Flipper's frames with the GPIO19 sniffer and replay them exactly.
-- **Volume steps get dropped** when sent too fast; Step Gap tunes the spacing.
-- The front-panel volume encoder reads oddly (its common pin sits near 2.5 V), so I dropped emulating it in favour of IR injection.
+## Music Assistant
+
+In Music Assistant's Home Assistant plugin, expose the Power switch (power controls) and Volume Percent (volume controls). Then on the AirPlay player, set Power control → the Power switch, Volume control → Volume Percent, Mute → fake. Starting the player wakes the receiver on the TV input; its volume slider drives the receiver.
 
 ## Setup
 

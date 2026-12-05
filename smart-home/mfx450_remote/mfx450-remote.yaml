@@ -1,16 +1,27 @@
-# Magnavox MFX 450 receiver control by wired RC-5 injection (ESPHome).
+# Magnavox MFX 450 receiver control by wired RC-5 injection.
 # ESP32 GPIO18 --1k-- front board 7403 pin 1 (IR receiver output); GND -- 7403 pin 3.
+# GPIO19 --1k-- 7403 pin 1 as well: sniffer that sees both the real IR module and our own frames.
 # Codes: on+TV = A0 cmd63, off = A17 cmd12, vol up/down = A16 cmd16/17, mute = A16 cmd13, CD = A20 cmd63.
 # Volume range 0-50, no feedback from the receiver: state is tracked here.
-# send_rc5 = one button press via ESPHome's RC-5 encoder; `frames` > 1 repeats the same frame
-# (same toggle bit), like holding the remote button.
-# Tuning in HA: Step Gap (ms between volume steps), Repeat Frames (frames per power/source press).
-# HA action esphome.mfx450_remote_send_rc5 (addr, cmd, frames) sends any code, for testing.
+# Every press flips the RC-5 toggle bit (like a real remote), then sends N identical frames
+# ~114 ms apart (same toggle = holding the button) via the raw encoder in send_rc5_frames.
+# Source/power keys must be HELD: the receiver ignores fewer than 5 frames (~0.5 s); Repeat Frames defaults to 7.
+# Volume: the receiver drops rapid separate taps (so does a real remote tapped fast), but its own
+# hold auto-repeat is exact: a hold of F frames moves max(1, F - 4) steps (1 step on the first frame,
+# ~0.5 s repeat delay, then 1 step per frame). So every volume change is ONE press:
+# 1 step = single tap, N >= 2 steps = hold of N + Hold Offset (4) frames. Step Gap = pause after each move.
+# Resync / Volume 0: hold down 56 frames (always reaches 0), wait 3 s, then one hold up to the tracked value.
+# A resync runs whenever the ESP wakes the receiver (Power on while off, or Source while off).
+# Power on while already on only re-selects TV (no resync), so players can call turn_on freely.
+# Volume Percent (0-100) mirrors Volume x2 for Music Assistant's percentage volume control.
+# Power state is remembered in a restored global; nothing is sent to the receiver at ESP boot.
+# Diagnostics: Frames Sent / Frames Seen / Frames Decoded counters (Reset Counters button),
+# Last RC5 / Last Raw, and API action hold_line_low (~10 s low for a multimeter on pin 1).
+# HA action esphome.mfx450_remote_send_rc5 (addr, cmd, frames) sends any code as one press/hold, for testing.
 # HA action esphome.mfx450_remote_send_rc5_toggle (addr, cmd, toggle, frames) sets the toggle bit explicitly.
-# Sniffer: GPIO19 jumpered to GPIO18 reads the IR line; Last RC5 / Last Raw text sensors show what it saw.
 #
-# Status (2026-12): volume, mute and standby work. Wake / source select (cmd 63) is accepted from
-# a real remote but not yet from the ESP; the sniffer is there to capture and compare the two.
+# Status (2026-12): power, wake, TV/CD select, mute and absolute volume all work; tested exact over
+# long mixed volume runs. Driven from Music Assistant as the "Living Room Speakers" player's power and volume.
 
 esphome:
   name: mfx450-remote
@@ -36,6 +47,7 @@ api:
             addr: !lambda 'return addr;'
             cmd: !lambda 'return cmd;'
             frames: !lambda 'return frames;'
+            gap: 89
     - action: send_rc5_toggle
       variables:
         addr: int
@@ -43,27 +55,22 @@ api:
         toggle: int
         frames: int
       then:
+        - script.execute:
+            id: send_rc5_frames
+            addr: !lambda 'return addr;'
+            cmd: !lambda 'return cmd;'
+            toggle: !lambda 'return toggle;'
+            frames: !lambda 'return frames;'
+            gap: 89
+    - action: hold_line_low
+      then:
         - repeat:
-            count: !lambda 'return frames < 1 ? 1 : frames;'
+            count: 330
             then:
               - remote_transmitter.transmit_raw:
+                  code:
+                    - 30000
                   transmitter_id: ir_tx
-                  code: !lambda |-
-                    // RC-5, explicit toggle bit. 1 = space then mark, 0 = mark then space (889 us halves).
-                    uint16_t f = (1 << 13) | (((cmd & 0x40) ? 0 : 1) << 12) | ((toggle ? 1 : 0) << 11) |
-                                 ((addr & 0x1F) << 6) | (cmd & 0x3F);
-                    std::vector<int32_t> out;
-                    auto push = [&](int32_t v) {
-                      if (!out.empty() && ((out.back() > 0) == (v > 0))) out.back() += v;
-                      else out.push_back(v);
-                    };
-                    for (int i = 13; i >= 0; i--) {
-                      if (f & (1 << i)) { push(-889); push(889); }
-                      else { push(889); push(-889); }
-                    }
-                    if (!out.empty() && out.front() < 0) out.erase(out.begin());
-                    return out;
-              - delay: 89ms
 
 ota:
   - platform: esphome
@@ -77,6 +84,27 @@ wifi:
 
 captive_portal:
 
+globals:
+  # RC-5 toggle bit; flipped once per button press, like a real remote.
+  - id: rc5_toggle
+    type: bool
+    initial_value: 'false'
+  # Receiver power as last commanded (restored across ESP reboots without sending anything).
+  - id: power_on
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  # Diagnostic counters.
+  - id: n_sent
+    type: uint32_t
+    initial_value: '0'
+  - id: n_seen
+    type: uint32_t
+    initial_value: '0'
+  - id: n_decoded
+    type: uint32_t
+    initial_value: '0'
+
 # Demodulated RC-5 straight into the receiver's IR line: no carrier, active low, open drain.
 remote_transmitter:
   id: ir_tx
@@ -88,7 +116,7 @@ remote_transmitter:
       open_drain: true
   carrier_duty_percent: 100%
 
-# Listens to the same line (GPIO19 jumpered to GPIO18): low = mark.
+# Sniffer on GPIO19, wired to the same IR line: low = mark.
 remote_receiver:
   id: ir_rx
   pin:
@@ -98,10 +126,12 @@ remote_receiver:
   tolerance: 30%
   idle: 6ms
   on_rc5:
+    - lambda: 'id(n_decoded)++;'
     - text_sensor.template.publish:
         id: last_rc5
         state: !lambda 'return "addr=" + to_string(x.address) + " cmd=" + to_string(x.command);'
   on_raw:
+    - lambda: 'if (x.size() >= 10) id(n_seen)++;'
     - text_sensor.template.publish:
         id: last_raw
         state: !lambda |-
@@ -124,7 +154,31 @@ text_sensor:
     icon: mdi:waveform
     entity_category: diagnostic
 
+sensor:
+  - platform: template
+    name: Frames Sent
+    icon: mdi:upload
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: 'return id(n_sent);'
+  - platform: template
+    name: Frames Seen
+    icon: mdi:eye
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: 'return id(n_seen);'
+  - platform: template
+    name: Frames Decoded
+    icon: mdi:check-decagram
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 2s
+    lambda: 'return id(n_decoded);'
+
 script:
+  # One button press: new toggle bit, then `frames` identical frames `gap` ms apart.
   - id: send_rc5
     mode: queued
     max_runs: 60
@@ -132,32 +186,75 @@ script:
       addr: int
       cmd: int
       frames: int
+      gap: int
     then:
-      - remote_transmitter.transmit_rc5:
-          transmitter_id: ir_tx
-          address: !lambda 'return addr;'
-          command: !lambda 'return cmd;'
-          repeat:
-            times: !lambda 'return frames < 1 ? 1 : frames;'
-            wait_time: 89ms
+      - lambda: 'id(rc5_toggle) = !id(rc5_toggle);'
+      - script.execute:
+          id: send_rc5_frames
+          addr: !lambda 'return addr;'
+          cmd: !lambda 'return cmd;'
+          toggle: !lambda 'return id(rc5_toggle) ? 1 : 0;'
+          frames: !lambda 'return frames;'
+          gap: !lambda 'return gap;'
+      - script.wait: send_rc5_frames
 
+  # Raw RC-5 encoder with an explicit toggle bit. 1 = space then mark, 0 = mark then space (889 us halves).
+  # A frame is 24.9 ms; standard remotes repeat every ~114 ms (gap 89 ms).
+  - id: send_rc5_frames
+    mode: queued
+    max_runs: 60
+    parameters:
+      addr: int
+      cmd: int
+      toggle: int
+      frames: int
+      gap: int
+    then:
+      - repeat:
+          count: !lambda 'return frames < 1 ? 1 : frames;'
+          then:
+            - lambda: 'id(n_sent)++;'
+            - remote_transmitter.transmit_raw:
+                transmitter_id: ir_tx
+                code: !lambda |-
+                  uint16_t f = (1 << 13) | (((cmd & 0x40) ? 0 : 1) << 12) | ((toggle ? 1 : 0) << 11) |
+                               ((addr & 0x1F) << 6) | (cmd & 0x3F);
+                  std::vector<int32_t> out;
+                  auto push = [&](int32_t v) {
+                    if (!out.empty() && ((out.back() > 0) == (v > 0))) out.back() += v;
+                    else out.push_back(v);
+                  };
+                  for (int i = 13; i >= 0; i--) {
+                    if (f & (1 << i)) { push(-889); push(889); }
+                    else { push(889); push(-889); }
+                  }
+                  if (!out.empty() && out.front() < 0) out.erase(out.begin());
+                  return out;
+            - delay: !lambda 'return (uint32_t) (gap < 1 ? 1 : gap);'
+
+  # Move the volume by `steps` as ONE press: a tap for 1 step, a hold of |steps| + Hold Offset frames otherwise.
   - id: vol_step
     mode: queued
     max_runs: 5
     parameters:
       steps: int
     then:
-      - repeat:
-          count: !lambda 'return abs(steps);'
+      - if:
+          condition:
+            lambda: 'return steps != 0;'
           then:
             - script.execute:
                 id: send_rc5
                 addr: 16
                 cmd: !lambda 'return steps > 0 ? 16 : 17;'
-                frames: 1
+                frames: !lambda |-
+                  int n = abs(steps);
+                  return n == 1 ? 1 : n + (int) id(hold_offset).state;
+                gap: 89
             - script.wait: send_rc5
             - delay: !lambda 'return (uint32_t) id(step_gap).state;'
 
+  # Hold down to 0 (52 steps covers 0-50 plus slack), let the receiver settle, then hold up to the tracked volume.
   - id: vol_resync
     mode: single
     then:
@@ -165,10 +262,18 @@ script:
           id: vol_step
           steps: -52
       - script.wait: vol_step
-      - delay: 1s
+      - delay: 3s
       - script.execute:
           id: vol_step
           steps: !lambda 'return (int) id(vol).state;'
+
+  # After the ESP wakes the receiver: let it settle, then re-anchor the volume.
+  - id: wake_resync
+    mode: single
+    then:
+      - script.wait: send_rc5
+      - delay: 2s
+      - script.execute: vol_resync
 
 number:
   - platform: template
@@ -183,9 +288,34 @@ number:
     restore_value: true
     initial_value: 10
     set_action:
-      - script.execute:
-          id: vol_step
-          steps: !lambda 'return (int) x - (int) id(vol).state;'
+      - if:
+          condition:
+            lambda: 'return x <= 0;'
+          then:
+            # 0 is always exact: a long hold down re-anchors the tracked volume.
+            - script.execute:
+                id: vol_step
+                steps: -52
+          else:
+            - script.execute:
+                id: vol_step
+                steps: !lambda 'return (int) x - (int) id(vol).state;'
+
+  # 0-100 view of Volume (x2) for Music Assistant; setting it rounds to the nearest receiver step.
+  - platform: template
+    id: vol_pct
+    name: Volume Percent
+    icon: mdi:volume-high
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: slider
+    update_interval: 1s
+    lambda: 'return id(vol).state * 2;'
+    set_action:
+      - number.set:
+          id: vol
+          value: !lambda 'return roundf(x / 2.0f);'
 
   - platform: template
     id: step_gap
@@ -193,13 +323,26 @@ number:
     icon: mdi:timer-outline
     entity_category: config
     unit_of_measurement: ms
-    min_value: 100
+    min_value: 0
     max_value: 1500
-    step: 50
+    step: 10
     mode: box
     optimistic: true
     restore_value: true
     initial_value: 300
+
+  - platform: template
+    id: hold_offset
+    name: Hold Offset
+    icon: mdi:timer-sand
+    entity_category: config
+    min_value: 0
+    max_value: 10
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 4
 
   - platform: template
     id: power_frames
@@ -207,33 +350,54 @@ number:
     icon: mdi:repeat
     entity_category: config
     min_value: 1
-    max_value: 5
+    max_value: 15
     step: 1
     mode: box
     optimistic: true
     restore_value: true
-    initial_value: 3
+    initial_value: 7
 
 switch:
   - platform: template
     id: power
     name: Power
     icon: mdi:power
-    optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    # State comes from the restored global; DISABLED = no action is replayed at boot.
+    restore_mode: DISABLED
+    lambda: 'return id(power_on);'
     turn_on_action:
-      - script.execute:
-          id: send_rc5
-          addr: 0
-          cmd: 63
-          frames: !lambda 'return (int) id(power_frames).state;'
-      - lambda: 'id(source).publish_state("TV");'
+      - if:
+          condition:
+            lambda: 'return id(power_on);'
+          then:
+            # Already on: just make sure the TV input is selected, no resync.
+            - script.execute:
+                id: send_rc5
+                addr: 0
+                cmd: 63
+                frames: !lambda 'return (int) id(power_frames).state;'
+                gap: 89
+            - lambda: 'id(source).publish_state("TV");'
+          else:
+            - lambda: 'id(power_on) = true;'
+            - script.execute:
+                id: send_rc5
+                addr: 0
+                cmd: 63
+                frames: !lambda 'return (int) id(power_frames).state;'
+                gap: 89
+            - lambda: 'id(source).publish_state("TV");'
+            - script.execute: wake_resync
     turn_off_action:
+      - lambda: 'id(power_on) = false;'
+      - script.stop: wake_resync
+      - script.stop: vol_resync
       - script.execute:
           id: send_rc5
           addr: 17
           cmd: 12
           frames: !lambda 'return (int) id(power_frames).state;'
+          gap: 89
 
 select:
   - platform: template
@@ -251,29 +415,30 @@ select:
           addr: !lambda 'return x == "TV" ? 0 : 20;'
           cmd: 63
           frames: !lambda 'return (int) id(power_frames).state;'
-      - lambda: 'id(power).publish_state(true);'
+          gap: 89
+      - if:
+          condition:
+            lambda: 'return !id(power_on);'
+          then:
+            # Source select also wakes the receiver.
+            - lambda: 'id(power_on) = true;'
+            - script.execute: wake_resync
 
 button:
   - platform: template
     name: Volume Up
     icon: mdi:volume-plus
     on_press:
-      - script.execute:
-          id: send_rc5
-          addr: 16
-          cmd: 16
-          frames: 1
-      - lambda: 'id(vol).publish_state(std::min(50.0f, id(vol).state + 1));'
+      - number.increment:
+          id: vol
+          cycle: false
   - platform: template
     name: Volume Down
     icon: mdi:volume-minus
     on_press:
-      - script.execute:
-          id: send_rc5
-          addr: 16
-          cmd: 17
-          frames: 1
-      - lambda: 'id(vol).publish_state(std::max(0.0f, id(vol).state - 1));'
+      - number.decrement:
+          id: vol
+          cycle: false
   - platform: template
     name: Mute
     icon: mdi:volume-mute
@@ -283,9 +448,19 @@ button:
           addr: 16
           cmd: 13
           frames: 1
+          gap: 89
   - platform: template
     name: Resync Volume
     icon: mdi:sync
     entity_category: config
     on_press:
       - script.execute: vol_resync
+  - platform: template
+    name: Reset Counters
+    icon: mdi:counter
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(n_sent) = 0;
+          id(n_seen) = 0;
+          id(n_decoded) = 0;
