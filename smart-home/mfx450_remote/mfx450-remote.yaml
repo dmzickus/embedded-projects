@@ -1,0 +1,291 @@
+# Magnavox MFX 450 receiver control by wired RC-5 injection (ESPHome).
+# ESP32 GPIO18 --1k-- front board 7403 pin 1 (IR receiver output); GND -- 7403 pin 3.
+# Codes: on+TV = A0 cmd63, off = A17 cmd12, vol up/down = A16 cmd16/17, mute = A16 cmd13, CD = A20 cmd63.
+# Volume range 0-50, no feedback from the receiver: state is tracked here.
+# send_rc5 = one button press via ESPHome's RC-5 encoder; `frames` > 1 repeats the same frame
+# (same toggle bit), like holding the remote button.
+# Tuning in HA: Step Gap (ms between volume steps), Repeat Frames (frames per power/source press).
+# HA action esphome.mfx450_remote_send_rc5 (addr, cmd, frames) sends any code, for testing.
+# HA action esphome.mfx450_remote_send_rc5_toggle (addr, cmd, toggle, frames) sets the toggle bit explicitly.
+# Sniffer: GPIO19 jumpered to GPIO18 reads the IR line; Last RC5 / Last Raw text sensors show what it saw.
+#
+# Status (2026-12): volume, mute and standby work. Wake / source select (cmd 63) is accepted from
+# a real remote but not yet from the ESP; the sniffer is there to capture and compare the two.
+
+esphome:
+  name: mfx450-remote
+  friendly_name: Living Room Receiver
+
+esp32:
+  variant: esp32
+
+logger:
+
+api:
+  encryption:
+    key: !secret mfx450_api_key
+  actions:
+    - action: send_rc5
+      variables:
+        addr: int
+        cmd: int
+        frames: int
+      then:
+        - script.execute:
+            id: send_rc5
+            addr: !lambda 'return addr;'
+            cmd: !lambda 'return cmd;'
+            frames: !lambda 'return frames;'
+    - action: send_rc5_toggle
+      variables:
+        addr: int
+        cmd: int
+        toggle: int
+        frames: int
+      then:
+        - repeat:
+            count: !lambda 'return frames < 1 ? 1 : frames;'
+            then:
+              - remote_transmitter.transmit_raw:
+                  transmitter_id: ir_tx
+                  code: !lambda |-
+                    // RC-5, explicit toggle bit. 1 = space then mark, 0 = mark then space (889 us halves).
+                    uint16_t f = (1 << 13) | (((cmd & 0x40) ? 0 : 1) << 12) | ((toggle ? 1 : 0) << 11) |
+                                 ((addr & 0x1F) << 6) | (cmd & 0x3F);
+                    std::vector<int32_t> out;
+                    auto push = [&](int32_t v) {
+                      if (!out.empty() && ((out.back() > 0) == (v > 0))) out.back() += v;
+                      else out.push_back(v);
+                    };
+                    for (int i = 13; i >= 0; i--) {
+                      if (f & (1 << i)) { push(-889); push(889); }
+                      else { push(889); push(-889); }
+                    }
+                    if (!out.empty() && out.front() < 0) out.erase(out.begin());
+                    return out;
+              - delay: 89ms
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: Living Room Rec Fallback Hotspot
+    password: !secret mfx450_fallback_ap_password
+
+captive_portal:
+
+# Demodulated RC-5 straight into the receiver's IR line: no carrier, active low, open drain.
+remote_transmitter:
+  id: ir_tx
+  pin:
+    number: GPIO18
+    inverted: true
+    mode:
+      output: true
+      open_drain: true
+  carrier_duty_percent: 100%
+
+# Listens to the same line (GPIO19 jumpered to GPIO18): low = mark.
+remote_receiver:
+  id: ir_rx
+  pin:
+    number: GPIO19
+    inverted: true
+  dump: rc5
+  tolerance: 30%
+  idle: 6ms
+  on_rc5:
+    - text_sensor.template.publish:
+        id: last_rc5
+        state: !lambda 'return "addr=" + to_string(x.address) + " cmd=" + to_string(x.command);'
+  on_raw:
+    - text_sensor.template.publish:
+        id: last_raw
+        state: !lambda |-
+          std::string s;
+          for (auto v : x) {
+            s += to_string(v) + ",";
+            if (s.size() > 230) break;
+          }
+          return s;
+
+text_sensor:
+  - platform: template
+    id: last_rc5
+    name: Last RC5
+    icon: mdi:remote
+    entity_category: diagnostic
+  - platform: template
+    id: last_raw
+    name: Last Raw
+    icon: mdi:waveform
+    entity_category: diagnostic
+
+script:
+  - id: send_rc5
+    mode: queued
+    max_runs: 60
+    parameters:
+      addr: int
+      cmd: int
+      frames: int
+    then:
+      - remote_transmitter.transmit_rc5:
+          transmitter_id: ir_tx
+          address: !lambda 'return addr;'
+          command: !lambda 'return cmd;'
+          repeat:
+            times: !lambda 'return frames < 1 ? 1 : frames;'
+            wait_time: 89ms
+
+  - id: vol_step
+    mode: queued
+    max_runs: 5
+    parameters:
+      steps: int
+    then:
+      - repeat:
+          count: !lambda 'return abs(steps);'
+          then:
+            - script.execute:
+                id: send_rc5
+                addr: 16
+                cmd: !lambda 'return steps > 0 ? 16 : 17;'
+                frames: 1
+            - script.wait: send_rc5
+            - delay: !lambda 'return (uint32_t) id(step_gap).state;'
+
+  - id: vol_resync
+    mode: single
+    then:
+      - script.execute:
+          id: vol_step
+          steps: -52
+      - script.wait: vol_step
+      - delay: 1s
+      - script.execute:
+          id: vol_step
+          steps: !lambda 'return (int) id(vol).state;'
+
+number:
+  - platform: template
+    id: vol
+    name: Volume
+    icon: mdi:volume-high
+    min_value: 0
+    max_value: 50
+    step: 1
+    mode: slider
+    optimistic: true
+    restore_value: true
+    initial_value: 10
+    set_action:
+      - script.execute:
+          id: vol_step
+          steps: !lambda 'return (int) x - (int) id(vol).state;'
+
+  - platform: template
+    id: step_gap
+    name: Step Gap
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: ms
+    min_value: 100
+    max_value: 1500
+    step: 50
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 300
+
+  - platform: template
+    id: power_frames
+    name: Repeat Frames
+    icon: mdi:repeat
+    entity_category: config
+    min_value: 1
+    max_value: 5
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 3
+
+switch:
+  - platform: template
+    id: power
+    name: Power
+    icon: mdi:power
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - script.execute:
+          id: send_rc5
+          addr: 0
+          cmd: 63
+          frames: !lambda 'return (int) id(power_frames).state;'
+      - lambda: 'id(source).publish_state("TV");'
+    turn_off_action:
+      - script.execute:
+          id: send_rc5
+          addr: 17
+          cmd: 12
+          frames: !lambda 'return (int) id(power_frames).state;'
+
+select:
+  - platform: template
+    id: source
+    name: Source
+    icon: mdi:import
+    options:
+      - "TV"
+      - "CD"
+    optimistic: true
+    restore_value: true
+    set_action:
+      - script.execute:
+          id: send_rc5
+          addr: !lambda 'return x == "TV" ? 0 : 20;'
+          cmd: 63
+          frames: !lambda 'return (int) id(power_frames).state;'
+      - lambda: 'id(power).publish_state(true);'
+
+button:
+  - platform: template
+    name: Volume Up
+    icon: mdi:volume-plus
+    on_press:
+      - script.execute:
+          id: send_rc5
+          addr: 16
+          cmd: 16
+          frames: 1
+      - lambda: 'id(vol).publish_state(std::min(50.0f, id(vol).state + 1));'
+  - platform: template
+    name: Volume Down
+    icon: mdi:volume-minus
+    on_press:
+      - script.execute:
+          id: send_rc5
+          addr: 16
+          cmd: 17
+          frames: 1
+      - lambda: 'id(vol).publish_state(std::max(0.0f, id(vol).state - 1));'
+  - platform: template
+    name: Mute
+    icon: mdi:volume-mute
+    on_press:
+      - script.execute:
+          id: send_rc5
+          addr: 16
+          cmd: 13
+          frames: 1
+  - platform: template
+    name: Resync Volume
+    icon: mdi:sync
+    entity_category: config
+    on_press:
+      - script.execute: vol_resync
