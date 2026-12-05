@@ -14,6 +14,7 @@ Credentials never live in the code. Each networked sketch includes a gitignored 
 | [`bathroom_mqtt_quicker_door`](smart-home/bathroom_mqtt_quicker_door) ([wiring](smart-home/bathroom_mqtt_quicker_door/wiring.svg)) | ESP8266 | Bathroom door reed switch plus DHT temp and humidity, with fast door-state reporting |
 | [`alarm_panel`](smart-home/alarm_panel) ([wiring](smart-home/alarm_panel/wiring.svg)) | ESP32 | Door alarm: a 16-key keypad read on one analog pin through a resistor ladder, a reed switch, status LEDs, a buzzer, and an arm/disarm PIN with an entry delay |
 | [`egg_timer_proto`](smart-home/egg_timer_proto) ([wiring](smart-home/egg_timer_proto/wiring.svg)) | ESP32 | Rotary-encoder egg timer with an I²C LCD. [`home-assistant/`](smart-home/egg_timer_proto/home-assistant) has the HA package for the networked version: dashboard controls, an MQTT-synced countdown, and per-roommate phone alerts. An OLED animation version is in `iterations/`. |
+| [`mfx450_remote`](smart-home/mfx450_remote) | ESP32 (ESPHome) | Home Assistant control for a c.2000 Magnavox surround receiver by injecting RC-5 codes straight into its IR receiver's output line: volume, mute, standby, source. In progress: source select doesn't take yet. |
 | [`boiler_plate_esp_code`](smart-home/boiler_plate_esp_code) | ESP32 | My starting template for new MQTT devices |
 
 [`smart-home/iterations/`](smart-home/iterations) holds earlier versions of the devices above (LED strip, bathroom sensor, rotary light, alarm), kept to show how they evolved.
