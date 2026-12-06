@@ -3,6 +3,7 @@
 # GPIO19 --1k-- 7403 pin 1 as well: sniffer that sees both the real IR module and our own frames.
 # Codes: on+TV = A0 cmd63, off = A17 cmd12, vol up/down = A16 cmd16/17, mute = A16 cmd13, CD = A20 cmd63.
 # Volume range 0-50, no feedback from the receiver: state is tracked here.
+# Max Volume (default 35, HA config) caps every volume change: the receiver trips its protection above ~40.
 # Every press flips the RC-5 toggle bit (like a real remote), then sends N identical frames
 # ~114 ms apart (same toggle = holding the button) via the raw encoder in send_rc5_frames.
 # Source/power keys must be HELD: the receiver ignores fewer than 5 frames (~0.5 s); Repeat Frames defaults to 7.
@@ -13,15 +14,17 @@
 # Resync / Volume 0: hold down 56 frames (always reaches 0), wait 3 s, then one hold up to the tracked value.
 # A resync runs whenever the ESP wakes the receiver (Power on while off, or Source while off).
 # Power on while already on only re-selects TV (no resync), so players can call turn_on freely.
-# Volume Percent (0-100) mirrors Volume x2 for Music Assistant's percentage volume control.
+# Volume Percent is the volume as a percentage of Max Volume, for Music Assistant / Alexa / Spotify
+# (100% = Max Volume, 50% = half of it).
+# Muted switch (MA/Alexa) = volume-0 mute: remembers the volume, holds down to 0, unmute holds back up.
+# It never uses the receiver's toggling MUTE key, so it can't end up inverted. A volume change while muted
+# unmutes; wake and standby clear it. The Mute button still sends the receiver's real MUTE toggle.
+# Wake Volume (default 15, 0 = keep last): the volume a wake resync lands on (capped at Max Volume).
 # Power state is remembered in a restored global; nothing is sent to the receiver at ESP boot.
 # Diagnostics: Frames Sent / Frames Seen / Frames Decoded counters (Reset Counters button),
-# Last RC5 / Last Raw, and API action hold_line_low (~10 s low for a multimeter on pin 1).
+# Last RC5 / Last Raw, and the Hold IR Line Low switch (holds pin 1 low for a multimeter, auto-off 2 min).
 # HA action esphome.mfx450_remote_send_rc5 (addr, cmd, frames) sends any code as one press/hold, for testing.
 # HA action esphome.mfx450_remote_send_rc5_toggle (addr, cmd, toggle, frames) sets the toggle bit explicitly.
-#
-# Status (2026-12): power, wake, TV/CD select, mute and absolute volume all work; tested exact over
-# long mixed volume runs. Driven from Music Assistant as the "Living Room Speakers" player's power and volume.
 
 esphome:
   name: mfx450-remote
@@ -64,13 +67,7 @@ api:
             gap: 89
     - action: hold_line_low
       then:
-        - repeat:
-            count: 330
-            then:
-              - remote_transmitter.transmit_raw:
-                  code:
-                    - 30000
-                  transmitter_id: ir_tx
+        - switch.turn_on: hold_sw
 
 ota:
   - platform: esphome
@@ -94,6 +91,21 @@ globals:
     type: bool
     restore_value: true
     initial_value: 'false'
+  # Hold IR Line Low switch state (multimeter test).
+  - id: hold_low
+    type: bool
+    initial_value: 'false'
+  # Volume-0 mute state, and the volume to restore on unmute.
+  - id: muted
+    type: bool
+    initial_value: 'false'
+  - id: pre_mute_vol
+    type: float
+    initial_value: '20'
+  # Clamped target of the current Volume change.
+  - id: vol_target
+    type: float
+    initial_value: '0'
   # Diagnostic counters.
   - id: n_sent
     type: uint32_t
@@ -115,6 +127,9 @@ remote_transmitter:
       output: true
       open_drain: true
   carrier_duty_percent: 100%
+  # Blocking: each frame finishes before the gap starts (25 ms + 89 ms = 114 ms, like a real remote),
+  # and hold_line_low really holds. ESPHome 2025.11+ defaults to non-blocking.
+  non_blocking: false
 
 # Sniffer on GPIO19, wired to the same IR line: low = mark.
 remote_receiver:
@@ -265,15 +280,40 @@ script:
       - delay: 3s
       - script.execute:
           id: vol_step
-          steps: !lambda 'return (int) id(vol).state;'
+          steps: !lambda 'return (int) fminf(id(vol).state, id(max_vol).state);'
 
   # After the ESP wakes the receiver: let it settle, then re-anchor the volume.
   - id: wake_resync
     mode: single
     then:
+      - lambda: |-
+          id(muted) = false;
+          id(mute_sw).publish_state(false);
+          if (id(wake_vol).state > 0) id(vol).publish_state(fminf(id(wake_vol).state, id(max_vol).state));
       - script.wait: send_rc5
       - delay: 2s
       - script.execute: vol_resync
+
+  # Multimeter test: keep the line low (30 ms chunks, 1 ms breather so the watchdog stays happy) while the switch is on.
+  - id: hold_loop
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: 'return id(hold_low);'
+          then:
+            - remote_transmitter.transmit_raw:
+                transmitter_id: ir_tx
+                code:
+                  - 30000
+            - delay: 1ms
+
+  # Safety: the hold switches itself off after 2 minutes.
+  - id: hold_timeout
+    mode: restart
+    then:
+      - delay: 120s
+      - switch.turn_off: hold_sw
 
 number:
   - platform: template
@@ -284,10 +324,13 @@ number:
     max_value: 50
     step: 1
     mode: slider
-    optimistic: true
+    # Not optimistic: the set action publishes the clamped value itself (Max Volume cap).
+    optimistic: false
     restore_value: true
     initial_value: 10
     set_action:
+      # Any volume change (other than the mute itself) counts as unmuting.
+      - lambda: 'if (id(muted)) { id(muted) = false; id(mute_sw).publish_state(false); }'
       - if:
           condition:
             lambda: 'return x <= 0;'
@@ -296,12 +339,16 @@ number:
             - script.execute:
                 id: vol_step
                 steps: -52
+            - lambda: 'id(vol).publish_state(0);'
           else:
+            - lambda: 'id(vol_target) = roundf(fminf(x, id(max_vol).state));'
             - script.execute:
                 id: vol_step
-                steps: !lambda 'return (int) x - (int) id(vol).state;'
+                steps: !lambda 'return (int) id(vol_target) - (int) id(vol).state;'
+            - lambda: 'id(vol).publish_state(id(vol_target));'
 
-  # 0-100 view of Volume (x2) for Music Assistant; setting it rounds to the nearest receiver step.
+  # Volume as a percentage of Max Volume, for Music Assistant / Alexa / Spotify.
+  # (Name kept: renaming would change the entity's unique ID and break MA's volume control.)
   - platform: template
     id: vol_pct
     name: Volume Percent
@@ -311,11 +358,58 @@ number:
     step: 1
     mode: slider
     update_interval: 1s
-    lambda: 'return id(vol).state * 2;'
+    # While volume-0 muted, keep showing the pre-mute volume so Music Assistant doesn't "correct" it back.
+    lambda: |-
+      float m = fmaxf(id(max_vol).state, 1.0f);
+      float v = id(muted) ? id(pre_mute_vol) : id(vol).state;
+      return fminf(roundf(v * 100.0f / m), 100.0f);
     set_action:
-      - number.set:
-          id: vol
-          value: !lambda 'return roundf(x / 2.0f);'
+      - if:
+          condition:
+            # Ignore MA re-sending the pre-mute volume while muted; any other value is a real change (and unmutes).
+            lambda: |-
+              float m = fmaxf(id(max_vol).state, 1.0f);
+              return !(id(muted) && roundf(x) == fminf(roundf(id(pre_mute_vol) * 100.0f / m), 100.0f));
+          then:
+            - number.set:
+                id: vol
+                value: !lambda 'return roundf(fminf(x, 100.0f) * id(max_vol).state / 100.0f);'
+
+  # Hard cap for every volume change; 100% Volume Percent = this. Lowering it pulls the volume down too.
+  - platform: template
+    id: max_vol
+    name: Max Volume
+    icon: mdi:volume-vibrate
+    entity_category: config
+    min_value: 10
+    max_value: 40
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 35
+    on_value:
+      - if:
+          condition:
+            lambda: 'return !id(muted) && id(vol).state > x;'
+          then:
+            - number.set:
+                id: vol
+                value: !lambda 'return x;'
+
+  # Volume the receiver lands on whenever the ESP wakes it (0 = keep the last volume).
+  - platform: template
+    id: wake_vol
+    name: Wake Volume
+    icon: mdi:volume-source
+    entity_category: config
+    min_value: 0
+    max_value: 50
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 15
 
   - platform: template
     id: step_gap
@@ -389,7 +483,7 @@ switch:
             - lambda: 'id(source).publish_state("TV");'
             - script.execute: wake_resync
     turn_off_action:
-      - lambda: 'id(power_on) = false;'
+      - lambda: 'id(power_on) = false; id(muted) = false; id(mute_sw).publish_state(false);'
       - script.stop: wake_resync
       - script.stop: vol_resync
       - script.execute:
@@ -398,6 +492,51 @@ switch:
           cmd: 12
           frames: !lambda 'return (int) id(power_frames).state;'
           gap: 89
+
+  # Multimeter test: holds the IR line low while on (auto-off after 2 min).
+  - platform: template
+    id: hold_sw
+    name: Hold IR Line Low
+    icon: mdi:arrow-collapse-down
+    entity_category: diagnostic
+    restore_mode: DISABLED
+    lambda: 'return id(hold_low);'
+    turn_on_action:
+      - lambda: 'id(hold_low) = true;'
+      - script.execute: hold_loop
+      - script.execute: hold_timeout
+    turn_off_action:
+      - lambda: 'id(hold_low) = false;'
+      - script.stop: hold_timeout
+
+  # Volume-0 mute for Music Assistant / Alexa: hold down to 0, then hold back up on unmute (never inverted).
+  - platform: template
+    id: mute_sw
+    name: Muted
+    icon: mdi:volume-mute
+    restore_mode: DISABLED
+    lambda: 'return id(muted);'
+    turn_on_action:
+      - if:
+          condition:
+            lambda: 'return !id(muted);'
+          then:
+            - lambda: |-
+                id(pre_mute_vol) = id(vol).state;
+                id(muted) = true;
+            - script.execute:
+                id: vol_step
+                steps: !lambda 'return -((int) id(vol).state + 2);'
+            - lambda: 'id(vol).publish_state(0);'
+    turn_off_action:
+      - if:
+          condition:
+            lambda: 'return id(muted);'
+          then:
+            - lambda: 'id(muted) = false;'
+            - number.set:
+                id: vol
+                value: !lambda 'return id(pre_mute_vol);'
 
 select:
   - platform: template
@@ -443,6 +582,7 @@ button:
     name: Mute
     icon: mdi:volume-mute
     on_press:
+      # The receiver's own MUTE key (toggles; HA can't see its state).
       - script.execute:
           id: send_rc5
           addr: 16
