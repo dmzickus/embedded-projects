@@ -64,6 +64,14 @@ HA actions: `send_rc5` (addr, cmd, frames) sends one press or hold, `send_rc5_to
 
 In Music Assistant's Home Assistant plugin, expose the Power switch (power controls) and Volume Percent (volume controls). Then on the AirPlay player, set Power control → the Power switch, Volume control → Volume Percent, Mute → fake. Starting the player wakes the receiver on the TV input; its volume slider drives the receiver.
 
+Set the player's **announce volume** strategy to "Do not adjust volume": raising and restoring it would cost two slow volume holds per announcement.
+
+**Tested end to end (Dec 2026):** a Spotify track played from standby. The receiver wakes on TV immediately and MA starts playing about 4 s later. The resync holds the volume at 0 and then climbs back, so the set level is reached about 11 s after the play command. In practice that sounds like a fade-in. The player is exposed to Alexa for on/off and volume.
+
+## Known limitation
+
+The receiver gives no feedback, so front-panel or other-remote use (e.g. a Flipper) isn't seen. HA's power and volume state stay stale until the next command or resync.
+
 ## Setup
 
 Copy `secrets.example.yaml` to your ESPHome `secrets.yaml` and fill it in, then install `mfx450-remote.yaml` from the ESPHome dashboard.
