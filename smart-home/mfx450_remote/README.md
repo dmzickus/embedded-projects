@@ -47,7 +47,8 @@ The receiver gives no feedback, so the ESP tracks volume (0-50) itself and re-an
 - **Wake Volume** (default 15) is where a wake lands, whatever it was left at.
 
 - **Resync** holds Volume Down for 56 frames (always reaches 0), waits 3 s, then holds back up to the tracked value.
-- A resync runs automatically whenever the ESP **wakes** the receiver (Power on from standby, or Source while off). Power on while already on only re-selects TV.
+- The resync runs **just before standby**: hold to 0, back up to Wake Volume, then standby. The receiver keeps its volume through standby, so waking is instant and music starts at the right level with no sweep. Power on while already on only re-selects TV.
+- **Changes are coalesced.** Setting Volume only sets a target; one loop moves the receiver toward the latest target. A fast slider drag from Spotify or Music Assistant becomes one or two holds instead of a queue of them (four quick changes took 15 frames).
 - Setting **Volume 0** is always exact (same long hold down).
 
 ## Home Assistant entities
@@ -79,7 +80,7 @@ Set the player's **announce volume** strategy to "Do not adjust volume": raising
 
 **Spotify:** with the Spotify Connect plugin's volume set to "Sync Spotify app volume", the app's slider drives the receiver. Right after a transfer or resume it can overshoot for a few seconds before settling.
 
-**Tested end to end (Dec 2026):** a Spotify track played from standby. The receiver wakes on TV immediately and MA starts playing about 4 s later. The resync holds the volume at 0 and then climbs back, so the set level is reached about 11 s after the play command. In practice that sounds like a fade-in. The player is exposed to Alexa for on/off and volume.
+**Tested end to end (Dec 2026):** a Spotify track played from standby. The receiver wakes on TV immediately and MA starts playing about 4 s later. The resync holds the volume at 0 and then climbs back, so the set level is reached about 11 s after the play command. (That was before the resync moved to standby; now it starts at the wake volume.) The player is exposed to Alexa for on/off and volume.
 
 ## Known limitations
 

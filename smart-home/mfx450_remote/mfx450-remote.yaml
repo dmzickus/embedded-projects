@@ -11,8 +11,11 @@
 # hold auto-repeat is exact: a hold of F frames moves max(1, F - 4) steps (1 step on the first frame,
 # ~0.5 s repeat delay, then 1 step per frame). So every volume change is ONE press:
 # 1 step = single tap, N >= 2 steps = hold of N + Hold Offset (4) frames. Step Gap = pause after each move.
+# Volume changes are coalesced: Volume only sets a target, and vol_apply moves the receiver (tracked in rx_vol)
+# toward the LATEST target, so a fast slider drag (Spotify, MA) becomes one or two holds instead of a queue.
 # Resync / Volume 0: hold down 56 frames (always reaches 0), wait 3 s, then one hold up to the tracked value.
-# A resync runs whenever the ESP wakes the receiver (Power on while off, or Source while off).
+# The resync runs just BEFORE standby (down to 0, up to Wake Volume, then standby), so waking is instant:
+# the receiver keeps its volume through standby and the ESP just assumes Wake Volume.
 # Power on while already on only re-selects TV (no resync), so players can call turn_on freely.
 # Volume Percent is the volume as a percentage of Max Volume, for Music Assistant / Alexa / Spotify
 # (100% = Max Volume, 50% = half of it).
@@ -102,9 +105,16 @@ globals:
   - id: pre_mute_vol
     type: float
     initial_value: '20'
-  # Clamped target of the current Volume change.
+  # Target volume (clamped), and the volume the receiver is actually at (as far as the ESP knows).
   - id: vol_target
     type: float
+    initial_value: '0'
+  - id: rx_vol
+    type: float
+    restore_value: true
+    initial_value: '15'
+  - id: step_req
+    type: int
     initial_value: '0'
   # Diagnostic counters.
   - id: n_sent
@@ -269,30 +279,79 @@ script:
             - script.wait: send_rc5
             - delay: !lambda 'return (uint32_t) id(step_gap).state;'
 
+  # Move the receiver toward vol_target until it gets there; picks up new targets set while it runs.
+  # Target 0 always uses the long hold down, which re-anchors.
+  - id: vol_apply
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: 'return roundf(id(rx_vol)) != roundf(id(vol_target));'
+          then:
+            - lambda: |-
+                int t = (int) roundf(id(vol_target));
+                id(step_req) = t <= 0 ? -52 : t - (int) roundf(id(rx_vol));
+            - script.execute:
+                id: vol_step
+                steps: !lambda 'return id(step_req);'
+            - script.wait: vol_step
+            - lambda: 'id(rx_vol) = id(step_req) == -52 ? 0 : id(rx_vol) + id(step_req);'
+
   # Hold down to 0 (52 steps covers 0-50 plus slack), let the receiver settle, then hold up to the tracked volume.
   - id: vol_resync
     mode: single
     then:
+      - script.stop: vol_apply
+      - script.wait: vol_step
       - script.execute:
           id: vol_step
           steps: -52
       - script.wait: vol_step
       - delay: 3s
+      - lambda: 'id(vol_target) = roundf(fminf(id(vol).state, id(max_vol).state));'
       - script.execute:
           id: vol_step
-          steps: !lambda 'return (int) fminf(id(vol).state, id(max_vol).state);'
+          steps: !lambda 'return (int) id(vol_target);'
+      - script.wait: vol_step
+      - lambda: 'id(rx_vol) = id(vol_target);'
 
-  # After the ESP wakes the receiver: let it settle, then re-anchor the volume.
+  # After the ESP wakes the receiver: no IR needed, it is already at the volume the standby sequence left it at.
   - id: wake_resync
     mode: single
     then:
       - lambda: |-
           id(muted) = false;
           id(mute_sw).publish_state(false);
-          if (id(wake_vol).state > 0) id(vol).publish_state(fminf(id(wake_vol).state, id(max_vol).state));
+          id(vol_target) = id(rx_vol);
+          id(vol).publish_state(id(rx_vol));
+
+  # Before standby: re-anchor (hold to 0), go up to Wake Volume (or keep the current volume if it's 0), then standby.
+  # Nothing is playing by then, so the volume sweep isn't heard.
+  - id: standby_seq
+    mode: single
+    then:
+      - script.stop: vol_apply
+      - script.wait: vol_step
       - script.wait: send_rc5
+      - script.execute:
+          id: vol_step
+          steps: -52
+      - script.wait: vol_step
       - delay: 2s
-      - script.execute: vol_resync
+      - lambda: |-
+          float t = id(wake_vol).state > 0 ? id(wake_vol).state : id(vol).state;
+          id(vol_target) = roundf(fminf(t, id(max_vol).state));
+      - script.execute:
+          id: vol_step
+          steps: !lambda 'return (int) id(vol_target);'
+      - script.wait: vol_step
+      - lambda: 'id(rx_vol) = id(vol_target); id(vol).publish_state(id(vol_target));'
+      - script.execute:
+          id: send_rc5
+          addr: 17
+          cmd: 12
+          frames: !lambda 'return (int) id(power_frames).state;'
+          gap: 89
 
   # Multimeter test: keep the line low (30 ms chunks, 1 ms breather so the watchdog stays happy) while the switch is on.
   - id: hold_loop
@@ -330,22 +389,16 @@ number:
     initial_value: 10
     set_action:
       # Any volume change (other than the mute itself) counts as unmuting.
-      - lambda: 'if (id(muted)) { id(muted) = false; id(mute_sw).publish_state(false); }'
+      - lambda: |-
+          if (id(muted)) { id(muted) = false; id(mute_sw).publish_state(false); }
+          id(vol_target) = x <= 0 ? 0 : roundf(fminf(x, id(max_vol).state));
+          id(vol).publish_state(id(vol_target));
+      # 0 is always exact: vol_apply uses a long hold down that re-anchors.
       - if:
           condition:
-            lambda: 'return x <= 0;'
+            lambda: 'return !id(vol_apply).is_running();'
           then:
-            # 0 is always exact: a long hold down re-anchors the tracked volume.
-            - script.execute:
-                id: vol_step
-                steps: -52
-            - lambda: 'id(vol).publish_state(0);'
-          else:
-            - lambda: 'id(vol_target) = roundf(fminf(x, id(max_vol).state));'
-            - script.execute:
-                id: vol_step
-                steps: !lambda 'return (int) id(vol_target) - (int) id(vol).state;'
-            - lambda: 'id(vol).publish_state(id(vol_target));'
+            - script.execute: vol_apply
 
   # Volume as a percentage of Max Volume, for Music Assistant / Alexa / Spotify.
   # (Name kept: renaming would change the entity's unique ID and break MA's volume control.)
@@ -474,6 +527,7 @@ switch:
             - lambda: 'id(source).publish_state("TV");'
           else:
             - lambda: 'id(power_on) = true;'
+            - script.stop: standby_seq
             - script.execute:
                 id: send_rc5
                 addr: 0
@@ -486,12 +540,7 @@ switch:
       - lambda: 'id(power_on) = false; id(muted) = false; id(mute_sw).publish_state(false);'
       - script.stop: wake_resync
       - script.stop: vol_resync
-      - script.execute:
-          id: send_rc5
-          addr: 17
-          cmd: 12
-          frames: !lambda 'return (int) id(power_frames).state;'
-          gap: 89
+      - script.execute: standby_seq
 
   # Multimeter test: holds the IR line low while on (auto-off after 2 min).
   - platform: template
@@ -524,10 +573,13 @@ switch:
             - lambda: |-
                 id(pre_mute_vol) = id(vol).state;
                 id(muted) = true;
-            - script.execute:
-                id: vol_step
-                steps: !lambda 'return -((int) id(vol).state + 2);'
-            - lambda: 'id(vol).publish_state(0);'
+                id(vol_target) = 0;
+                id(vol).publish_state(0);
+            - if:
+                condition:
+                  lambda: 'return !id(vol_apply).is_running();'
+                then:
+                  - script.execute: vol_apply
     turn_off_action:
       - if:
           condition:
@@ -561,6 +613,7 @@ select:
           then:
             # Source select also wakes the receiver.
             - lambda: 'id(power_on) = true;'
+            - script.stop: standby_seq
             - script.execute: wake_resync
 
 button:
