@@ -1,6 +1,7 @@
 # Magnavox MFX 450 receiver control by wired RC-5 injection.
-# ESP32 GPIO18 --1k-- front board 7403 pin 1 (IR receiver output); GND -- 7403 pin 3.
-# GPIO19 --1k-- 7403 pin 1 as well: sniffer that sees both the real IR module and our own frames.
+# ESP32 GPIO23 --1k-- front board 7403 pin 1 (IR receiver output; open drain, only pulls low); GND -- receiver ground.
+# GPIO19 --100k-- 7403 pin 1 as well: sniffer that sees both the real IR module and our own frames.
+# (The drive was on GPIO18 until that pin died in Dec 2026.)
 # Codes: on+TV = A0 cmd63, off = A17 cmd12, vol up/down = A16 cmd16/17, mute = A16 cmd13, CD = A20 cmd63.
 # Volume range 0-50, no feedback from the receiver: state is tracked here.
 # Max Volume (default 35, HA config) caps every volume change: the receiver trips its protection above ~40.
@@ -130,8 +131,9 @@ globals:
 # Demodulated RC-5 straight into the receiver's IR line: no carrier, active low, open drain.
 remote_transmitter:
   id: ir_tx
+  # Open drain, inverted: mark = pull the line low, idle = let go.
   pin:
-    number: GPIO18
+    number: GPIO23
     inverted: true
     mode:
       output: true
