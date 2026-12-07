@@ -12,11 +12,13 @@ Instead of an IR LED, the ESP32 is wired straight into the receiver's IR receive
 
 | ESP32 | Receiver front board |
 |---|---|
-| GPIO18 → 1 kΩ | 7403 (GP1U28X IR receiver) pin 1, signal out |
-| GPIO19 → 1 kΩ | 7403 pin 1 too: sniffer, reads the same line |
+| GPIO23 → 1 kΩ | 7403 (GP1U28X IR receiver) pin 1, signal out |
+| GPIO19 → 100 kΩ | 7403 pin 1 too: sniffer, reads the same line |
 | GND | 7403 pin 3, ground |
 
-GPIO18 is open-drain and only ever pulls the line low; the 1 kΩ limits current against the receiver's 5 V pull-up. The ESP32 is powered from USB, not from the receiver. With both pins on pin 1, the sniffer sees the real IR module *and* the ESP's own frames.
+GPIO23 is open-drain and only ever pulls the line low; the 1 kΩ limits current against the receiver's 5 V pull-up. The 100 kΩ keeps the sniffer from loading the line. The ESP32 is powered from USB, not from the receiver, and the resistors sit on a small breadboard so no joint at the ESP takes strain. With both pins on pin 1, the sniffer sees the real IR module *and* the ESP's own frames.
+
+The drive was on GPIO18 until that pin died in December 2026 after a resistor lead broke loose. If the receiver ever ignores everything (Flipper included), check the joints on pin 1 first: a flaky connection there is what took it down.
 
 ## RC-5 codes (found with a Flipper Zero)
 
@@ -87,6 +89,32 @@ Set the player's **announce volume** strategy to "Do not adjust volume": raising
 - The receiver gives no feedback, so front-panel or other-remote use (e.g. a Flipper) isn't seen. HA's power and volume state stay stale until the next command or resync.
 - If the receiver loses mains power, the ESP doesn't know. Frames Seen stays at 0 while Frames Sent climbs, which is the quickest way to spot it.
 - Once, the receiver's front-panel microcontroller locked up and ignored all IR (the Flipper too). Unplugging it fixed that. The sniffer still saw every frame, which ruled out the wiring.
+
+## If it stops responding
+
+Work through these in order. Each step splits the problem in half, and most need only a multimeter.
+
+1. **Is the receiver on?** Mains off looks exactly like a dead IR line: Frames Sent climbs and Frames Seen stays at 0.
+2. **Try the Flipper** (RC-5, system 16, volume up), pointed at the receiver.
+   - Works: the receiver is fine, so the problem is on the ESP side. Go to step 5.
+   - Doesn't work: the receiver is ignoring all IR. Go to step 3.
+3. **Measure the IR line at rest** (breadboard row with the pin 1 wire, to GND). It should sit around 4-5 V.
+   - Around 2 V or lower: something is dragging the line down. Pull the ESP's wires off pin 1 and measure again. An unpowered ESP or a loose resistor lead does this.
+   - Still low with the ESP off it: unplug the receiver for 30 s; then reseat the pin 1 wire (that brought it back in Dec 2026).
+   - Still low: open the box. Reflow 7403 (IR module) pins 1-3, and check 7419/7421, the two small buffer transistors between the module and the front-panel chip. Clean the flux with isopropyl alcohol.
+4. **Front panel dead too, or the receiver ignores IR while the line looks fine:** power it up in service mode (hold Bass + Treble while plugging in), then power cycle. That cleared a locked-up front-panel chip once.
+5. **ESP side.** Reset Counters, send `send_rc5` (16, 16, 6 frames).
+   - Frames Seen = 0: the listener isn't on the line (wiring) or the receiver is off.
+   - Frames Seen = Frames Sent but nothing happens: turn on **Hold IR Line Low** and measure:
+     - GPIO23 pin to GND should be ~0.3 V. If it stays high, the pin may be dead; move the drive to another free GPIO and change `remote_transmitter` pin.
+     - Both legs of the 1 kΩ: the line side should drop to ~0.4 V. If both legs read the same low voltage, the resistor isn't actually in the IR line's row.
+6. **After any fix,** press **Resync Volume** so HA's number matches the receiver again.
+
+### Prevention
+
+- Never leave a bare resistor lead or wire end loose near the receiver: heat-shrink every joint, and strain-relieve the wires where they leave the box.
+- Keep the ESP powered. An unpowered ESP32 pulls the IR line low through its protection diodes, and the receiver goes deaf to every remote.
+- Don't add pull-ups to 5 V or transistor drivers on this line; plain 1 kΩ open-drain drive plus a 100 kΩ listener is what works.
 
 ## Setup
 
