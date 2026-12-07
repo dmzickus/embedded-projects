@@ -47,6 +47,7 @@ So every volume change is **one press**: a single tap for 1 step, a hold of `N +
 The receiver gives no feedback, so the ESP tracks volume (0-50) itself and re-anchors it:
 
 - **Max Volume** (default 35) caps every change. The receiver trips its protection above about 40.
+- **Override Volume Limit** (switch, off by default) raises the cap for the Volume slider and the Roku remote to **Override Max Volume** (default 40). It never comes back on after an ESP reboot, standby clears it, and turning it off pulls the volume back down to Max Volume. Volume Percent (Music Assistant, Alexa, Spotify) always stays capped at Max Volume.
 - **Wake Volume** (default 15) is where a wake lands, whatever it was left at.
 
 - **Resync** holds Volume Down for 56 frames (always reaches 0), waits 3 s, then holds back up to the tracked value.
@@ -62,17 +63,35 @@ The receiver gives no feedback, so the ESP tracks volume (0-50) itself and re-an
 | Volume (0-50) | Absolute volume, clamped to Max Volume |
 | Volume Percent (0-100) | Volume as a percentage of Max Volume, for Music Assistant, Alexa and Spotify (100% = 35) |
 | Max Volume, Wake Volume | Volume cap (35) and the level a wake lands on (15) |
+| Override Volume Limit (switch), Override Max Volume | Safeguard override: lifts the cap to Override Max Volume (40) for the Volume slider and the Roku remote; off by default, cleared by standby |
 | Muted (switch) | Volume-0 mute: remembers the volume, holds to 0, unmute holds back up. Never uses the toggling MUTE key, so it can't end up inverted |
 | Source (TV/CD) | Input select; also wakes it |
 | Volume Up / Down, Mute, Resync Volume | Buttons. Mute sends the receiver's own MUTE toggle |
 | Step Gap, Hold Offset, Repeat Frames | Tuning (300 ms, 4, 7) |
-| Last RC5, Last Raw, Frames Sent / Seen / Decoded, Reset Counters | Sniffer diagnostics |
+| Last RC5, Last NEC, Last Raw, Frames Sent / Seen / Decoded, Reset Counters | Sniffer diagnostics |
 | IR Line Voltage | Resting level of the IR line (healthy about 4-5 V). A sag toward 2 V is the failure that made the receiver ignore every remote in Dec 2026 |
 | Hold IR Line Low (switch) | Holds the line low for a multimeter check, auto-off after 2 min |
 
 HA actions: `send_rc5` (addr, cmd, frames) sends one press or hold, `send_rc5_toggle` sets the toggle bit explicitly, `hold_line_low` turns on the Hold IR Line Low switch.
 
 The ESPHome remote transmitter needs `non_blocking: false` (2025.11+ defaults to non-blocking), and the multimeter hold is sent in 30 ms chunks so it doesn't trip the watchdog.
+
+## Roku TV remote passthrough
+
+The TV's Roku remote is IR (NEC, address `0xC7EA`), and pointed at the TV it also reaches the receiver's IR window, so the sniffer on pin 1 decodes it. Volume Up / Down / Mute on the Roku remote now drive the receiver, with no Home Assistant in the loop.
+
+| Roku key | First frame | Held repeats |
+|---|---|---|
+| Volume Up | `0x0F` | `0x8F` |
+| Volume Down | `0x10` | `0x90` |
+| Mute | `0x20` | `0xA0` |
+
+- **Live holds.** Holding a key, the Roku re-sends the whole frame about every 108 ms with bit 7 set. Right after each Roku frame ends, in the ~40 ms gap before the next, the ESP sends one RC-5 volume frame, keeping the same toggle bit for the whole hold. The receiver sees one held key and auto-repeats exactly like its own remote, so the volume moves while you hold, not after you let go.
+- **Tracking.** Volume / rx_vol update per frame with the same `frames - Hold Offset` rule, and frames stop at the cap (Max Volume, or Override Max Volume while the override is on).
+- **Mute** sends the receiver's own MUTE toggle once the remote has been quiet for 200 ms, so it never collides with a Roku frame.
+- Ignored while the receiver is off or while an HA volume move is running; HA volume moves wait for the Roku remote to go quiet.
+- `idle: 10ms` on the receiver: the ESP32 RMT ends a capture on any level held longer than `idle`, so the old 6 ms cut off NEC's 9 ms header mark and nothing decoded.
+- The count can drift by a step on long holds (the Roku repeats a little faster than the 114 ms the hold rule was measured at). The resync before standby re-anchors it.
 
 ## Music Assistant
 

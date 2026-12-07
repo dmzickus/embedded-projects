@@ -6,6 +6,9 @@
 # Codes: on+TV = A0 cmd63, off = A17 cmd12, vol up/down = A16 cmd16/17, mute = A16 cmd13, CD = A20 cmd63.
 # Volume range 0-50, no feedback from the receiver: state is tracked here.
 # Max Volume (default 35, HA config) caps every volume change: the receiver trips its protection above ~40.
+# Override Volume Limit (HA switch, off by default, cleared by standby and never restored at boot) raises the cap
+# for the Volume slider and the Roku remote to Override Max Volume (default 40). Turning it off pulls the volume
+# back down to Max Volume. Volume Percent (MA / Alexa / Spotify) always stays capped at Max Volume.
 # Every press flips the RC-5 toggle bit (like a real remote), then sends N identical frames
 # ~114 ms apart (same toggle = holding the button) via the raw encoder in send_rc5_frames.
 # Source/power keys must be HELD: the receiver ignores fewer than 5 frames (~0.5 s); Repeat Frames defaults to 7.
@@ -27,9 +30,17 @@
 # Wake Volume (default 15, 0 = keep last): the volume a wake resync lands on (capped at Max Volume).
 # Power state is remembered in a restored global; nothing is sent to the receiver at ESP boot.
 # Diagnostics: Frames Sent / Frames Seen / Frames Decoded counters (Reset Counters button),
-# Last RC5 / Last Raw, and the Hold IR Line Low switch (holds pin 1 low for a multimeter, auto-off 2 min).
+# Last RC5 / Last Raw / Last NEC, and the Hold IR Line Low switch (holds pin 1 low for a multimeter, auto-off 2 min).
 # HA action esphome.mfx450_remote_send_rc5 (addr, cmd, frames) sends any code as one press/hold, for testing.
 # HA action esphome.mfx450_remote_send_rc5_toggle (addr, cmd, toggle, frames) sets the toggle bit explicitly.
+# Roku TV remote passthrough: the Roku remote (NEC, address 0xC7EA) also reaches the receiver's IR module, so the
+# sniffer decodes it. Keys: Vol+ 0x0F, Vol- 0x10, Mute 0x20; while held the Roku repeats the full frame with
+# bit 7 set (0x8F / 0x90 / 0xA0). Volume is mirrored live: right after each Roku frame ends (in the ~40 ms gap
+# before the next one) the ESP sends ONE RC-5 vol frame, same toggle for the whole hold, so the receiver sees
+# a held key and auto-repeats exactly like its own remote (F frames = max(1, F - Hold Offset) steps).
+# Volume / rx_vol update per frame, and frames stop at the cap. Mute sends the receiver's real MUTE toggle
+# once the remote is quiet (200 ms). Ignored while the receiver is off or while an HA volume move is running.
+# idle is 10 ms so NEC's 9 ms header mark isn't cut off (the ESP32 RMT idle timeout applies to marks too).
 
 esphome:
   name: mfx450-remote
@@ -107,6 +118,10 @@ globals:
   - id: pre_mute_vol
     type: float
     initial_value: '20'
+  # Override Volume Limit: when true the cap is Override Max Volume instead of Max Volume (never restored).
+  - id: cap_override
+    type: bool
+    initial_value: 'false'
   # Target volume (clamped), and the volume the receiver is actually at (as far as the ESP knows).
   - id: vol_target
     type: float
@@ -118,6 +133,23 @@ globals:
   - id: step_req
     type: int
     initial_value: '0'
+  # Roku remote passthrough: time of the last Roku frame, RC-5 frames sent in the current hold,
+  # its direction (+1 / -1) and starting volume, and a pending mute press.
+  - id: roku_last_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: roku_frames
+    type: int
+    initial_value: '0'
+  - id: roku_dir
+    type: int
+    initial_value: '0'
+  - id: roku_start
+    type: int
+    initial_value: '0'
+  - id: roku_mute_req
+    type: bool
+    initial_value: 'false'
   # Diagnostic counters.
   - id: n_sent
     type: uint32_t
@@ -150,14 +182,63 @@ remote_receiver:
   pin:
     number: GPIO19
     inverted: true
-  dump: rc5
+  dump:
+    - rc5
+    - nec
   tolerance: 30%
-  idle: 6ms
+  # Longer than NEC's 9 ms header mark (the RMT ends a frame on any level held this long).
+  idle: 10ms
   on_rc5:
     - lambda: 'id(n_decoded)++;'
     - text_sensor.template.publish:
         id: last_rc5
         state: !lambda 'return "addr=" + to_string(x.address) + " cmd=" + to_string(x.command);'
+  on_nec:
+    - lambda: |-
+        if (x.address != 0xC7EA) return;
+        uint8_t c = x.command & 0xFF;
+        uint8_t key = c & 0x7F;
+        bool rep = (c & 0x80) != 0;
+        uint32_t now = millis();
+        bool held = rep && now - id(roku_last_ms) < 300;
+        id(roku_last_ms) = now;
+        if (key == 0x20) {
+          if (!held) id(roku_mute_req) = true;
+          return;
+        }
+        int dir = key == 0x0F ? 1 : (key == 0x10 ? -1 : 0);
+        if (dir == 0) return;
+        if (!id(power_on) || id(vol_apply).is_running() || id(vol_resync).is_running() ||
+            id(standby_seq).is_running()) {
+          id(roku_frames) = 0;
+          return;
+        }
+        // New press: fresh toggle bit, remember where the hold started.
+        if (!held || dir != id(roku_dir) || id(roku_frames) == 0) {
+          id(roku_dir) = dir;
+          id(roku_frames) = 0;
+          id(roku_start) = (int) roundf(id(rx_vol));
+          id(rc5_toggle) = !id(rc5_toggle);
+          if (id(muted)) { id(muted) = false; id(mute_sw).publish_state(false); }
+        }
+        // Where the receiver will be after one more held frame; stop at the cap / 0.
+        int ho = (int) id(hold_offset).state;
+        int f = id(roku_frames) + 1;
+        int steps = f <= ho ? 1 : f - ho;
+        int target = id(roku_start) + dir * steps;
+        int cap = (int) (id(cap_override) ? id(override_max).state : id(max_vol).state);
+        if (target > cap || target < 0) return;
+        id(roku_frames) = f;
+        id(send_rc5_frames).execute(16, dir > 0 ? 16 : 17, id(rc5_toggle) ? 1 : 0, 1, 1);
+        id(rx_vol) = target;
+        id(vol_target) = target;
+        id(vol).publish_state(target);
+    - text_sensor.template.publish:
+        id: last_nec
+        state: !lambda |-
+          char b[40];
+          snprintf(b, sizeof(b), "addr=0x%04X cmd=0x%04X", x.address, x.command);
+          return std::string(b);
   on_raw:
     - lambda: 'if (x.size() >= 10) id(n_seen)++;'
     - text_sensor.template.publish:
@@ -170,6 +251,15 @@ remote_receiver:
           }
           return s;
 
+# Roku Mute: sent once the Roku remote has been quiet for 200 ms, so it doesn't collide with its frames.
+interval:
+  - interval: 50ms
+    then:
+      - lambda: |-
+          if (!id(roku_mute_req) || millis() - id(roku_last_ms) < 200) return;
+          id(roku_mute_req) = false;
+          if (id(power_on)) id(send_rc5).execute(16, 13, 1, 89);
+
 text_sensor:
   - platform: template
     id: last_rc5
@@ -180,6 +270,11 @@ text_sensor:
     id: last_raw
     name: Last Raw
     icon: mdi:waveform
+    entity_category: diagnostic
+  - platform: template
+    id: last_nec
+    name: Last NEC
+    icon: mdi:remote-tv
     entity_category: diagnostic
 
 sensor:
@@ -301,6 +396,7 @@ script:
 
   # Move the receiver toward vol_target until it gets there; picks up new targets set while it runs.
   # Target 0 always uses the long hold down, which re-anchors.
+  # Waits while the Roku remote is sending, so the ESP's frames don't collide with it on the IR line.
   - id: vol_apply
     mode: single
     then:
@@ -308,6 +404,10 @@ script:
           condition:
             lambda: 'return roundf(id(rx_vol)) != roundf(id(vol_target));'
           then:
+            - wait_until:
+                condition:
+                  lambda: 'return millis() - id(roku_last_ms) > 200;'
+                timeout: 3s
             - lambda: |-
                 int t = (int) roundf(id(vol_target));
                 id(step_req) = t <= 0 ? -52 : t - (int) roundf(id(rx_vol));
@@ -328,7 +428,9 @@ script:
           steps: -52
       - script.wait: vol_step
       - delay: 3s
-      - lambda: 'id(vol_target) = roundf(fminf(id(vol).state, id(max_vol).state));'
+      - lambda: |-
+          float cap = id(cap_override) ? id(override_max).state : id(max_vol).state;
+          id(vol_target) = roundf(fminf(id(vol).state, cap));
       - script.execute:
           id: vol_step
           steps: !lambda 'return (int) id(vol_target);'
@@ -403,7 +505,7 @@ number:
     max_value: 50
     step: 1
     mode: slider
-    # Not optimistic: the set action publishes the clamped value itself (Max Volume cap).
+    # Not optimistic: the set action publishes the clamped value itself (Max Volume cap, or Override Max Volume).
     optimistic: false
     restore_value: true
     initial_value: 10
@@ -411,7 +513,8 @@ number:
       # Any volume change (other than the mute itself) counts as unmuting.
       - lambda: |-
           if (id(muted)) { id(muted) = false; id(mute_sw).publish_state(false); }
-          id(vol_target) = x <= 0 ? 0 : roundf(fminf(x, id(max_vol).state));
+          float cap = id(cap_override) ? id(override_max).state : id(max_vol).state;
+          id(vol_target) = x <= 0 ? 0 : roundf(fminf(x, cap));
           id(vol).publish_state(id(vol_target));
       # 0 is always exact: vol_apply uses a long hold down that re-anchors.
       - if:
@@ -464,11 +567,25 @@ number:
     on_value:
       - if:
           condition:
-            lambda: 'return !id(muted) && id(vol).state > x;'
+            lambda: 'return !id(muted) && !id(cap_override) && id(vol).state > x;'
           then:
             - number.set:
                 id: vol
                 value: !lambda 'return x;'
+
+  # The cap while Override Volume Limit is on. The receiver trips its protection above ~40.
+  - platform: template
+    id: override_max
+    name: Override Max Volume
+    icon: mdi:volume-vibrate
+    entity_category: config
+    min_value: 35
+    max_value: 50
+    step: 1
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: 40
 
   # Volume the receiver lands on whenever the ESP wakes it (0 = keep the last volume).
   - platform: template
@@ -557,10 +674,30 @@ switch:
             - lambda: 'id(source).publish_state("TV");'
             - script.execute: wake_resync
     turn_off_action:
-      - lambda: 'id(power_on) = false; id(muted) = false; id(mute_sw).publish_state(false);'
+      - lambda: 'id(power_on) = false; id(muted) = false; id(mute_sw).publish_state(false); id(cap_override) = false;'
       - script.stop: wake_resync
       - script.stop: vol_resync
       - script.execute: standby_seq
+
+  # Safeguard override: lets the Volume slider and the Roku remote go up to Override Max Volume.
+  # Off by default, never restored at boot, and cleared by standby. Turning it off pulls the volume back to Max Volume.
+  - platform: template
+    id: override_sw
+    name: Override Volume Limit
+    icon: mdi:shield-off-outline
+    restore_mode: DISABLED
+    lambda: 'return id(cap_override);'
+    turn_on_action:
+      - lambda: 'id(cap_override) = true;'
+    turn_off_action:
+      - lambda: 'id(cap_override) = false;'
+      - if:
+          condition:
+            lambda: 'return !id(muted) && id(vol).state > id(max_vol).state;'
+          then:
+            - number.set:
+                id: vol
+                value: !lambda 'return id(max_vol).state;'
 
   # Multimeter test: holds the IR line low while on (auto-off after 2 min).
   - platform: template
