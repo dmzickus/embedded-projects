@@ -14,6 +14,7 @@ Instead of an IR LED, the ESP32 is wired straight into the receiver's IR receive
 |---|---|
 | GPIO23 → 1 kΩ | 7403 (GP1U28X IR receiver) pin 1, signal out |
 | GPIO19 → 100 kΩ | 7403 pin 1 too: sniffer, reads the same line |
+| GPIO34 ← 100 kΩ / 100 kΩ divider | 7403 pin 1: IR Line Voltage (analog), the line's health |
 | GND | 7403 pin 3, ground |
 
 GPIO23 is open-drain and only ever pulls the line low; the 1 kΩ limits current against the receiver's 5 V pull-up. The 100 kΩ keeps the sniffer from loading the line. The ESP32 is powered from USB, not from the receiver, and the resistors sit on a small breadboard so no joint at the ESP takes strain. With both pins on pin 1, the sniffer sees the real IR module *and* the ESP's own frames.
@@ -66,6 +67,7 @@ The receiver gives no feedback, so the ESP tracks volume (0-50) itself and re-an
 | Volume Up / Down, Mute, Resync Volume | Buttons. Mute sends the receiver's own MUTE toggle |
 | Step Gap, Hold Offset, Repeat Frames | Tuning (300 ms, 4, 7) |
 | Last RC5, Last Raw, Frames Sent / Seen / Decoded, Reset Counters | Sniffer diagnostics |
+| IR Line Voltage | Resting level of the IR line (healthy about 4-5 V). A sag toward 2 V is the failure that made the receiver ignore every remote in Dec 2026 |
 | Hold IR Line Low (switch) | Holds the line low for a multimeter check, auto-off after 2 min |
 
 HA actions: `send_rc5` (addr, cmd, frames) sends one press or hold, `send_rc5_toggle` sets the toggle bit explicitly, `hold_line_low` turns on the Hold IR Line Low switch.
@@ -98,7 +100,7 @@ Work through these in order. Each step splits the problem in half, and most need
 2. **Try the Flipper** (RC-5, system 16, volume up), pointed at the receiver.
    - Works: the receiver is fine, so the problem is on the ESP side. Go to step 5.
    - Doesn't work: the receiver is ignoring all IR. Go to step 3.
-3. **Measure the IR line at rest** (breadboard row with the pin 1 wire, to GND). It should sit around 4-5 V.
+3. **Check IR Line Voltage** in HA, or measure the breadboard row with the pin 1 wire to GND. It should sit around 4-5 V.
    - Around 2 V or lower: something is dragging the line down. Pull the ESP's wires off pin 1 and measure again. An unpowered ESP or a loose resistor lead does this.
    - Still low with the ESP off it: unplug the receiver for 30 s; then reseat the pin 1 wire (that brought it back in Dec 2026).
    - Still low: open the box. Reflow 7403 (IR module) pins 1-3, and check 7419/7421, the two small buffer transistors between the module and the front-panel chip. Clean the flux with isopropyl alcohol.
