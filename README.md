@@ -9,7 +9,7 @@ Credentials never live in the code. Each networked sketch includes a gitignored 
 ## smart-home/: devices in daily use
 | Sketch | Board | What it does |
 |---|---|---|
-| [`dylan_light_knob`](smart-home/dylan_light_knob) ([wiring](smart-home/dylan_light_knob/wiring.svg)) | ESP32 | Rotary encoder, button and DHT11 that control a roommate's lights through HA. v2 adds non-blocking reconnects, last-will availability, debounced and coalesced encoder input, and OTA two ways: an HA `update` entity over MQTT/HTTP, and ArduinoOTA. Uses MQTT discovery. |
+| [`dylan_light_knob`](smart-home/dylan_light_knob) ([wiring](smart-home/dylan_light_knob/wiring.svg)) | ESP32 | Rotary encoder, button and DHT11 that control a roommate's lights through HA. v3 is an ESP-NOW node on the apartment mesh (Channel 6): no Wi-Fi or MQTT connection and no credentials in the firmware. A gateway bridges its packets to MQTT and pushes OTA updates, and [`mesh-ota.yml`](.github/workflows/mesh-ota.yml) builds and flashes it on every push. v2 (Wi-Fi + MQTT with OTA) is in git history. |
 | [`led_living_room_v2`](smart-home/led_living_room_v2) ([wiring](smart-home/led_living_room_v2/wiring.svg)) | ESP8266 | Living room RGB strip as an MQTT light: on/off, brightness, color, availability, mDNS and ArduinoOTA |
 | [`bathroom_mqtt_quicker_door`](smart-home/bathroom_mqtt_quicker_door) ([wiring](smart-home/bathroom_mqtt_quicker_door/wiring.svg)) | ESP8266 | Bathroom door reed switch plus DHT temp and humidity, with fast door-state reporting |
 | [`alarm_panel`](smart-home/alarm_panel) ([wiring](smart-home/alarm_panel/wiring.svg)) | ESP32 | Door alarm: a 16-key keypad read on one analog pin through a resistor ladder, a reed switch, status LEDs, a buzzer, and an arm/disarm PIN with an entry delay |
@@ -18,6 +18,10 @@ Credentials never live in the code. Each networked sketch includes a gitignored 
 | [`boiler_plate_esp_code`](smart-home/boiler_plate_esp_code) | ESP32 | My starting template for new MQTT devices |
 
 [`smart-home/iterations/`](smart-home/iterations) holds earlier versions of the devices above (LED strip, bathroom sensor, rotary light, alarm), kept to show how they evolved.
+
+## tools/
+- `wiring.py`: generates each device's `wiring.svg` from its pin definitions.
+- `meshflash.sh`: pushes a `.bin` to an ESP-NOW mesh node through the gateway's OTA portal and waits for the node to confirm. Used by the `Mesh OTA` workflow.
 
 ## rtc-clock/
 An over-engineered DS3231 clock, built up through several versions: multiple screens, time-since counters, and LDR-based auto dimming. `rtcDimmable` is the latest ([wiring](rtc-clock/rtcDimmable/wiring.svg), Arduino Mega).

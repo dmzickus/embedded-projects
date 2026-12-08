@@ -1,39 +1,35 @@
-// Dylan Light Knob -- rotary encoder + button + DHT11, talks to HA over MQTT.
-// v2: non-blocking reconnects, no retained commands, LWT availability,
-//     coalesced brightness steps, and OTA (HA update entity + Arduino IDE).
+// Dylan Light Knob v3: ESP-NOW node on the apartment mesh (Channel 6).
+// Rotary encoder + button + DHT11. Packets go to the ESP-NOW gateway, which
+// publishes them verbatim to MQTT, so HA topics and automations are unchanged from v2.
 //
-// Release a new version:
-//   1. Bump FW_VERSION below.
-//   2. Sketch -> Export Compiled Binary.
-//   3. Copy build/.../dylan_light_knob.ino.bin to
-//        \\<HA>\config\www\firmware\<OTA_FOLDER>\dylan_light_knob.bin
-//      and set the version in dylan_light_knob.json there: {"version":"2.0.1"}
-//   4. HA -> Settings -> Updates -> Dylan Light Knob -> Install.
+// Changes from v2:
+//   - No Wi-Fi/MQTT connection: no reconnect lag, no "offline" knob.
+//   - No secrets.h: the .bin no longer contains Wi-Fi/MQTT credentials.
+//   - OTA comes from the gateway web UI (http://<GATEWAY_IP>/). Stage the .bin for
+//     "dylan_light_knob", then turn the knob or wait at most 60 s for the heartbeat.
+//   - Reports ota_ok / ota_fail so the gateway can verify the update.
+//
+// Board: ESP32 Dev Module, partition scheme with OTA (the default "4MB with spiffs" works).
+// Builds on Arduino-ESP32 core 2.x or 3.x. Needs the Adafruit DHT library.
 
 #include <WiFi.h>
-#include <PubSubClient.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Update.h>
 #include <DHT.h>
-#include <HTTPClient.h>
-#include <HTTPUpdate.h>
-#include <ArduinoOTA.h>
-#include "secrets.h"
 
-#define FW_VERSION "2.0.0"
-#define DEVICE_ID  "dylan_light_knob"
+#define FW_VERSION  "3.0.1"
+#define DEVICE_ID   "dylan_light_knob"
+#define ESPNOW_CHAN 6
 
-// ==== Topics ====
-// Commands are NOT retained (a retained "toggle" replays on every HA restart).
-const char* T_STATE    = "home/lights/esp32/state";             // "toggle" / "reset"
-const char* T_STEP     = "home/lights/esp32/brightness/step";   // signed int, detents since last send
-const char* T_OLD_STEP = "home/lights/esp32/brightness/state";  // v1 topic, cleared on connect
-const char* T_TEMP     = "home/sensors/esp32/dylan/temp";
-const char* T_HUM      = "home/sensors/esp32/dylan/humidity";
-const char* T_AVAIL    = "home/lights/esp32/status";            // "online" / "offline" (LWT)
-const char* T_FW_STATE = "home/lights/esp32/fw/state";          // JSON for the HA update entity
-const char* T_FW_CMD   = "home/lights/esp32/fw/cmd";            // "install" / "check"
-const char* T_RSSI     = "home/lights/esp32/rssi";
+// ==== Topics (same as v2, so the existing HA automations keep working) ====
+const char* T_STATE = "home/lights/esp32/state";            // "toggle" / "reset"
+const char* T_STEP  = "home/lights/esp32/brightness/step";  // signed int, detents since last send
+const char* T_TEMP  = "home/sensors/esp32/dylan/temp";      // degrees F
+const char* T_HUM   = "home/sensors/esp32/dylan/humidity";  // %
+const char* T_AVAIL = "home/lights/esp32/status";           // heartbeat + OTA handshake
 
-// ==== Pins ====
+// ==== Pins (unchanged) ====
 const int PIN_CLK = 14;
 const int PIN_DT  = 27;
 const int PIN_SW  = 26;
@@ -41,20 +37,47 @@ const int PIN_LED = 2;
 const int PIN_DHT = 4;
 
 // ==== Timing ====
-const uint32_t WIFI_RETRY_MS     = 10000;
-const uint32_t WIFI_GIVEUP_MS    = 5UL * 60 * 1000;   // reboot if WiFi is gone this long
-const uint32_t MQTT_RETRY_MS     = 3000;
-const uint32_t STEP_SEND_MS      = 80;                // coalesce encoder detents
+const uint32_t STEP_SEND_MS      = 80;      // coalesce encoder detents
 const uint32_t SENSOR_MS         = 30000;
-const uint32_t FW_CHECK_MS       = 6UL * 3600 * 1000;
+const uint32_t HEARTBEAT_MS      = 60000;   // a staged OTA starts within this long
 const uint32_t BTN_DEBOUNCE_MS   = 30;
-const uint32_t BTN_HOLD_MS       = 1000;              // hold = reset to white 100%
+const uint32_t BTN_HOLD_MS       = 1000;    // hold = reset
+const uint32_t OTA_TIMEOUT_MS    = 90000;   // give up if the stream stalls
 
-WiFiClient netClient;
-PubSubClient mqtt(netClient);
+// ==== Mesh packet structs (must match gateway, bridge & repeaters byte for byte) ====
+typedef struct __attribute__((packed)) struct_message {
+    char topic[64];
+    char device_id[32];
+    char payload[64];
+    uint32_t msg_id;
+    uint8_t origin_mac[6];
+} struct_message;
+
+typedef struct __attribute__((packed)) ota_packet_t {
+    uint8_t packet_type;   // 0=START, 1=DATA, 2=DONE, 3=OTA_PENDING
+    uint16_t seq_num;
+    uint32_t total_size;
+    uint16_t total_chunks;
+    uint8_t payload[200];
+    uint8_t length;
+    uint8_t target_mac[6];
+    uint16_t transfer_id;
+} ota_packet_t;
+
+const uint8_t BROADCAST[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+uint8_t selfMac[6];
+uint32_t msgCounter;
+
 DHT dht(PIN_DHT, DHT11);
 
-// ---- Encoder (interrupt-driven so nothing in loop() can miss a detent) ----
+// ---- OTA packets are queued from the radio callback and handled in loop(),
+//      so flash writes never block the Wi-Fi task ----
+QueueHandle_t otaQueue;
+bool otaMode = false, otaInProgress = false;
+uint32_t otaLastPacketMs = 0, otaReceivedBytes = 0;
+uint16_t otaExpectedSeq = 0;
+
+// ---- Encoder (interrupt-driven, same as v2) ----
 volatile int encSteps = 0;
 portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -64,191 +87,138 @@ void IRAM_ATTR onEncoder() {
   if (now - lastUs < 1500) return;          // contact bounce
   lastUs = now;
   portENTER_CRITICAL_ISR(&encMux);
-  if (digitalRead(PIN_DT)) encSteps--;      // same direction as v1
+  if (digitalRead(PIN_DT)) encSteps--;
   else                     encSteps++;
   portEXIT_CRITICAL_ISR(&encMux);
 }
 
 // ---- State ----
-uint32_t lastWifiTry = 0, wifiLostSince = 0, lastMqttTry = 0;
-uint32_t lastStepSend = 0, lastSensor = 0, lastFwCheck = 0;
-bool otaIdeStarted = false;
-bool fwInstallRequested = false, fwCheckRequested = false;
-String latestVersion = FW_VERSION;
-
+uint32_t lastStepSend = 0, lastSensor = 0, lastHeartbeat = 0;
 int btnRaw = HIGH, btnStable = HIGH;
 uint32_t btnChanged = 0, btnSince = 0;
 bool btnHoldFired = false;
-
 uint32_t ledFlashUntil = 0;
 
 // ==========================================================
-// LED: solid = connected, slow blink = no WiFi, fast blink = no MQTT,
-//      quick off-flash = action sent.
+// LED: solid = running, quick off-flash = packet sent, fast blink = OTA in progress
 // ==========================================================
 void flashLed() { ledFlashUntil = millis() + 60; }
 
 void updateLed() {
   uint32_t now = millis();
   bool on;
-  if (now < ledFlashUntil)                    on = false;
-  else if (WiFi.status() != WL_CONNECTED)     on = (now / 1000) % 2;
-  else if (!mqtt.connected())                 on = (now / 150) % 2;
-  else                                        on = true;
+  if (otaMode)                  on = (now / 100) % 2;
+  else if (now < ledFlashUntil) on = false;
+  else                          on = true;
   digitalWrite(PIN_LED, on ? HIGH : LOW);
 }
 
 // ==========================================================
-// MQTT helpers
+// ESP-NOW send / receive
 // ==========================================================
-void publishCmd(const char* payload) {
-  if (!mqtt.connected()) return;            // drop stale commands rather than replay them later
-  mqtt.publish(T_STATE, payload, false);
+void sendMesh(const char* topic, const char* payload) {
+  // Back-to-back broadcasts get dropped along the mesh (humidity right after
+  // temperature never arrived), so keep sends at least 40 ms apart.
+  static uint32_t lastSendMs = 0;
+  uint32_t since = millis() - lastSendMs;
+  if (lastSendMs && since < 40) delay(40 - since);
+  lastSendMs = millis();
+
+  struct_message msg;
+  memset(&msg, 0, sizeof(msg));
+  strncpy(msg.topic, topic, sizeof(msg.topic) - 1);
+  strncpy(msg.device_id, DEVICE_ID, sizeof(msg.device_id) - 1);
+  strncpy(msg.payload, payload, sizeof(msg.payload) - 1);
+  msg.msg_id = ++msgCounter;
+  memcpy(msg.origin_mac, selfMac, 6);
+  esp_now_send(BROADCAST, (uint8_t*)&msg, sizeof(msg));
   flashLed();
 }
 
-void publishFwState(bool inProgress, int pct = -1) {
-  String j = String("{\"installed_version\":\"" FW_VERSION "\",\"latest_version\":\"") + latestVersion +
-             "\",\"in_progress\":" + (inProgress ? "true" : "false");
-  if (pct >= 0) j += ",\"update_percentage\":" + String(pct);
-  j += "}";
-  mqtt.publish(T_FW_STATE, j.c_str(), true);
-}
-
-void publishDiscovery() {
-  const char* dev =
-    "\"dev\":{\"ids\":[\"" DEVICE_ID "\"],\"name\":\"Dylan Light Knob\","
-    "\"mf\":\"ESP32 Custom\",\"mdl\":\"Rotary knob + DHT11\",\"sw\":\"" FW_VERSION "\"}";
-
-  String upd = String("{\"name\":\"Firmware\",\"uniq_id\":\"" DEVICE_ID "_fw\",\"dev_cla\":\"firmware\",") +
-    "\"stat_t\":\"" + T_FW_STATE + "\",\"cmd_t\":\"" + T_FW_CMD + "\",\"pl_inst\":\"install\"," +
-    "\"avty_t\":\"" + T_AVAIL + "\",\"ent_cat\":\"config\"," + dev + "}";
-  mqtt.publish("homeassistant/update/" DEVICE_ID "/config", upd.c_str(), true);
-
-  String rssi = String("{\"name\":\"WiFi signal\",\"uniq_id\":\"" DEVICE_ID "_rssi\",") +
-    "\"stat_t\":\"" + T_RSSI + "\",\"unit_of_meas\":\"dBm\",\"dev_cla\":\"signal_strength\"," +
-    "\"stat_cla\":\"measurement\",\"ent_cat\":\"diagnostic\",\"avty_t\":\"" + T_AVAIL + "\"," + dev + "}";
-  mqtt.publish("homeassistant/sensor/" DEVICE_ID "_rssi/config", rssi.c_str(), true);
-
-  String btn = String("{\"name\":\"Check for update\",\"uniq_id\":\"" DEVICE_ID "_fwcheck\",") +
-    "\"cmd_t\":\"" + T_FW_CMD + "\",\"pl_prs\":\"check\",\"ent_cat\":\"config\"," +
-    "\"avty_t\":\"" + T_AVAIL + "\"," + dev + "}";
-  mqtt.publish("homeassistant/button/" DEVICE_ID "_fwcheck/config", btn.c_str(), true);
-}
-
-void onMqttMessage(char* topic, byte* payload, unsigned int len) {
-  String msg;
-  for (unsigned int i = 0; i < len; i++) msg += (char)payload[i];
-  msg.trim();
-  if (strcmp(topic, T_FW_CMD) == 0) {
-    if (msg == "install") fwInstallRequested = true;   // done from loop(), not inside the callback
-    else if (msg == "check") fwCheckRequested = true;
-  }
-}
-
-void serviceMqtt() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  if (mqtt.connected()) { mqtt.loop(); return; }
-
-  uint32_t now = millis();
-  if (lastMqttTry && now - lastMqttTry < MQTT_RETRY_MS) return;
-  lastMqttTry = now;
-
-  Serial.print("MQTT connecting... ");
-  // Unique client ID + last will: the broker marks us offline if we drop.
-  if (mqtt.connect(DEVICE_ID, MQTT_USER, MQTT_PASS, T_AVAIL, 1, true, "offline")) {
-    Serial.println("ok");
-    mqtt.publish(T_AVAIL, "online", true);
-    // Wipe the retained commands v1 left behind so HA stops replaying them.
-    mqtt.publish(T_STATE, "", true);
-    mqtt.publish(T_OLD_STEP, "", true);
-    mqtt.subscribe(T_FW_CMD);
-    publishDiscovery();
-    publishFwState(false);
-    fwCheckRequested = true;
-  } else {
-    Serial.printf("failed rc=%d\n", mqtt.state());
-  }
+// Callback signature changed in Arduino-ESP32 core 3.x; this builds on 2.x and 3.x.
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+void onDataRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+#else
+void onDataRecv(const uint8_t* mac, const uint8_t* data, int len) {
+#endif
+  if (len != sizeof(ota_packet_t)) return;                  // telemetry from other nodes: ignore
+  const ota_packet_t* pkt = (const ota_packet_t*)data;
+  if (memcmp(pkt->target_mac, selfMac, 6) != 0) return;   // OTA for someone else
+  xQueueSend(otaQueue, pkt, 0);
 }
 
 // ==========================================================
-// WiFi (never blocks loop)
+// OTA (gateway-driven, matches the mesh protocol)
 // ==========================================================
-void serviceWifi() {
-  uint32_t now = millis();
-  if (WiFi.status() == WL_CONNECTED) {
-    wifiLostSince = 0;
-    if (!otaIdeStarted) {                     // ArduinoOTA needs WiFi up for mDNS
-      ArduinoOTA.begin();
-      otaIdeStarted = true;
-      Serial.print("WiFi up, IP ");
-      Serial.println(WiFi.localIP());
-    }
-    return;
-  }
-  if (!wifiLostSince) wifiLostSince = now;
-  if (now - wifiLostSince > WIFI_GIVEUP_MS) {
-    Serial.println("WiFi gone too long, rebooting");
-    ESP.restart();
-  }
-  if (now - lastWifiTry > WIFI_RETRY_MS) {
-    lastWifiTry = now;
-    Serial.println("WiFi reconnecting...");
-    WiFi.reconnect();
-  }
+void otaEnter() {
+  if (otaMode) return;
+  otaMode = true;
+  otaInProgress = false;
+  otaLastPacketMs = millis();
+  detachInterrupt(digitalPinToInterrupt(PIN_CLK));          // no ISR while flash is busy
+  Serial.println("OTA_PENDING -> ota_ready");
+  sendMesh(T_AVAIL, "ota_ready");
 }
 
-// ==========================================================
-// OTA via HA: version check + pull install
-// ==========================================================
-void checkLatestVersion() {
-  HTTPClient http;
-  http.setTimeout(3000);
-  if (!http.begin(netClient, OTA_BASE_URL "/" DEVICE_ID ".json")) return;
-  int code = http.GET();
-  if (code == 200) {
-    String body = http.getString();           // {"version":"2.0.1"}
-    int k = body.indexOf("\"version\"");
-    int a = body.indexOf('"', body.indexOf(':', k) + 1);
-    int b = body.indexOf('"', a + 1);
-    if (k >= 0 && a >= 0 && b > a) latestVersion = body.substring(a + 1, b);
-  } else {
-    Serial.printf("Version check HTTP %d\n", code);
-  }
-  http.end();
-  publishFwState(false);
-}
-
-void stopEncoderForFlash() { detachInterrupt(digitalPinToInterrupt(PIN_CLK)); }  // ISR can't run while flash is busy
-
-void installFromHA() {
-  Serial.println("Installing update from HA...");
-  publishFwState(true, 0);
-  stopEncoderForFlash();
-
-  static int lastPct = -1;
-  httpUpdate.onProgress([](int cur, int total) {
-    int pct = total > 0 ? (cur * 100L) / total : 0;
-    if (pct / 5 != lastPct / 5) {             // every 5%: progress bar in HA
-      lastPct = pct;
-      publishFwState(true, pct);
-      mqtt.loop();
-    }
-    digitalWrite(PIN_LED, (cur / 4096) % 2);  // flicker while flashing
-  });
-  httpUpdate.rebootOnUpdate(true);
-
-  t_httpUpdate_return r = httpUpdate.update(netClient, OTA_BASE_URL "/" DEVICE_ID ".bin");
-  // Only reached on failure (success reboots).
-  Serial.printf("Update failed (%d): %s\n", httpUpdate.getLastError(),
-                httpUpdate.getLastErrorString().c_str());
+void otaExit(const char* result) {
+  if (otaInProgress) Update.abort();
+  otaInProgress = false;
+  otaMode = false;
+  if (result) sendMesh(T_AVAIL, result);
+  encSteps = 0;
   attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
-  publishFwState(false);
-  (void)r;
+}
+
+void handleOtaPacket(const ota_packet_t& p) {
+  if (p.packet_type == 3) { otaEnter(); return; }           // OTA_PENDING
+  if (!otaMode) return;
+  otaLastPacketMs = millis();
+
+  if (p.packet_type == 0) {                                 // START
+    if (otaInProgress) Update.abort();
+    otaExpectedSeq = 0;
+    otaReceivedBytes = 0;
+    otaInProgress = Update.begin(p.total_size ? p.total_size : UPDATE_SIZE_UNKNOWN);
+    Serial.printf("OTA START %u bytes, %u chunks (%s)\n", (unsigned)p.total_size,
+                  p.total_chunks, otaInProgress ? "ok" : Update.errorString());
+    if (!otaInProgress) otaExit("ota_fail");
+  }
+  else if (p.packet_type == 1 && otaInProgress) {           // DATA (repeats with old seq are ignored)
+    if (p.seq_num != otaExpectedSeq) return;
+    if (Update.write((uint8_t*)p.payload, p.length) != p.length) {
+      Serial.println("OTA write failed");
+      otaExit("ota_fail");
+      return;
+    }
+    otaReceivedBytes += p.length;
+    otaExpectedSeq++;
+  }
+  else if (p.packet_type == 2 && otaInProgress) {           // DONE
+    if (p.seq_num == otaExpectedSeq && p.total_size == otaReceivedBytes && Update.end(true)) {
+      Serial.printf("OTA OK (%u bytes), rebooting\n", (unsigned)otaReceivedBytes);
+      otaInProgress = false;
+      sendMesh(T_AVAIL, "ota_ok");
+      delay(200);                                           // let the frame leave the radio
+      ESP.restart();
+    } else {
+      Serial.printf("OTA verify failed (%u/%u bytes, seq %u/%u)\n",
+                    (unsigned)otaReceivedBytes, (unsigned)p.total_size, otaExpectedSeq, p.seq_num);
+      otaExit("ota_fail");
+    }
+  }
+}
+
+void serviceOta() {
+  ota_packet_t p;
+  while (xQueueReceive(otaQueue, &p, 0) == pdTRUE) handleOtaPacket(p);
+  if (otaMode && millis() - otaLastPacketMs > OTA_TIMEOUT_MS) {
+    Serial.println("OTA timed out");
+    otaExit(nullptr);
+  }
 }
 
 // ==========================================================
-// Inputs
+// Inputs (same behavior as v2)
 // ==========================================================
 void handleEncoder() {
   if (millis() - lastStepSend < STEP_SEND_MS) return;
@@ -260,10 +230,9 @@ void handleEncoder() {
   if (steps == 0) return;
   lastStepSend = millis();
   steps = constrain(steps, -10, 10);
-  if (mqtt.connected()) {
-    mqtt.publish(T_STEP, String(steps).c_str(), false);
-    flashLed();
-  }
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%d", steps);
+  sendMesh(T_STEP, buf);
 }
 
 // short press = toggle (on release), hold 1 s = reset (fires while held)
@@ -274,25 +243,31 @@ void handleButton() {
   if (r != btnStable && now - btnChanged >= BTN_DEBOUNCE_MS) {
     btnStable = r;
     if (r == LOW) { btnSince = now; btnHoldFired = false; }
-    else if (!btnHoldFired) publishCmd("toggle");
+    else if (!btnHoldFired) sendMesh(T_STATE, "toggle");
   }
   if (btnStable == LOW && !btnHoldFired && now - btnSince >= BTN_HOLD_MS) {
     btnHoldFired = true;
-    publishCmd("reset");
+    sendMesh(T_STATE, "reset");
   }
 }
 
 void handleSensors() {
   if (millis() - lastSensor < SENSOR_MS) return;
   lastSensor = millis();
-  if (mqtt.connected()) mqtt.publish(T_RSSI, String(WiFi.RSSI()).c_str(), true);
   float h = dht.readHumidity();
-  float t = dht.readTemperature(true);       // F, same as v1
+  float t = dht.readTemperature(true);       // F, same as v1/v2
   if (isnan(h) || isnan(t)) { Serial.println("DHT read failed"); return; }
-  if (mqtt.connected()) {
-    mqtt.publish(T_TEMP, String(t, 1).c_str(), true);
-    mqtt.publish(T_HUM, String(h, 0).c_str(), true);
-  }
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%.1f", t);
+  sendMesh(T_TEMP, buf);
+  snprintf(buf, sizeof(buf), "%.0f", h);
+  sendMesh(T_HUM, buf);
+}
+
+void handleHeartbeat() {
+  if (millis() - lastHeartbeat < HEARTBEAT_MS) return;
+  lastHeartbeat = millis();
+  sendMesh(T_AVAIL, "online");               // also lets a staged OTA start within 60 s
 }
 
 // ==========================================================
@@ -302,53 +277,50 @@ void setup() {
   pinMode(PIN_DT, INPUT_PULLUP);
   pinMode(PIN_SW, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
-  attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
-  Serial.printf("\nDylan Light Knob v%s\n", FW_VERSION);
+  Serial.printf("\nDylan Light Knob v%s (ESP-NOW ch %d)\n", FW_VERSION, ESPNOW_CHAN);
 
+  otaQueue = xQueueCreate(24, sizeof(ota_packet_t));
+  msgCounter = esp_random() & 0xFFFF;        // fresh IDs after a reboot, so the gateway's dedup never eats them
+
+  // Radio on, locked to Channel 6, never joins Wi-Fi
   WiFi.mode(WIFI_STA);
-  WiFi.setHostname(DEVICE_ID);
-  WiFi.setSleep(false);                      // modem sleep adds 100-300 ms latency
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.disconnect();
+  WiFi.setSleep(false);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(ESPNOW_CHAN, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
+  esp_wifi_get_mac(WIFI_IF_STA, selfMac);
+  Serial.printf("MAC %02X:%02X:%02X:%02X:%02X:%02X\n",
+                selfMac[0], selfMac[1], selfMac[2], selfMac[3], selfMac[4], selfMac[5]);
 
-  mqtt.setServer(MQTT_HOST, 1883);
-  mqtt.setCallback(onMqttMessage);
-  mqtt.setBufferSize(768);                   // discovery payloads are bigger than the 256 default
-  mqtt.setKeepAlive(30);
-  mqtt.setSocketTimeout(2);
-
-  ArduinoOTA.setHostname(DEVICE_ID);
-  ArduinoOTA.setPassword(OTA_PASS);
-  ArduinoOTA.onStart([]() {
-    stopEncoderForFlash();
-    if (mqtt.connected()) publishFwState(true, 0);
-  });
-  ArduinoOTA.onError([](ota_error_t e) {
-    attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
-  });
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed, rebooting");
+    delay(1000);
+    ESP.restart();
+  }
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, BROADCAST, 6);
+  peer.channel = ESPNOW_CHAN;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+  esp_now_register_recv_cb(onDataRecv);
 
   dht.begin();
+  attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
+
+  sendMesh(T_AVAIL, "online");               // registers the knob in the gateway's device list
+  lastHeartbeat = millis();
+  lastSensor = millis() - SENSOR_MS + 2000;  // first DHT reading 2 s after boot
 }
 
 void loop() {
-  serviceWifi();
-  serviceMqtt();
-  if (otaIdeStarted) ArduinoOTA.handle();
-
-  handleEncoder();
-  handleButton();
-  handleSensors();
-
-  if (mqtt.connected()) {
-    if (fwCheckRequested || millis() - lastFwCheck > FW_CHECK_MS) {
-      fwCheckRequested = false;
-      lastFwCheck = millis();
-      checkLatestVersion();
-    }
-    if (fwInstallRequested) {
-      fwInstallRequested = false;
-      installFromHA();
-    }
+  serviceOta();
+  if (!otaMode) {
+    handleEncoder();
+    handleButton();
+    handleSensors();
+    handleHeartbeat();
   }
   updateLed();
+  delay(1);
 }
