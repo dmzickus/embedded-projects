@@ -18,7 +18,7 @@
 #include <Update.h>
 #include <DHT.h>
 
-#define FW_VERSION  "3.0.2"
+#define FW_VERSION  "3.0.3"
 #define DEVICE_ID   "dylan_light_knob"
 #define ESPNOW_CHAN 6
 
@@ -38,7 +38,7 @@ const int PIN_LED = 2;
 const int PIN_DHT = 4;
 
 // ==== Timing ====
-const uint32_t STEP_SEND_MS      = 80;      // coalesce encoder detents
+const uint32_t STEP_SEND_MS      = 150;     // coalesce encoder detents (each HA light call takes ~0.5 s)
 const uint32_t SENSOR_MS         = 30000;
 const uint32_t HEARTBEAT_MS      = 60000;   // a staged OTA starts within this long
 const uint32_t BTN_DEBOUNCE_MS   = 30;
@@ -78,19 +78,41 @@ bool otaMode = false, otaInProgress = false;
 uint32_t otaLastPacketMs = 0, otaReceivedBytes = 0;
 uint16_t otaExpectedSeq = 0;
 
-// ---- Encoder (interrupt-driven, same as v2) ----
+// ---- Encoder: full quadrature decoding on both pins ----
+// v1/v2 sampled DT on each CLK falling edge, so contact bounce read as alternating
+// +1/-1 steps (the light brightened and dimmed on one turn). This decodes every
+// valid Gray-code transition: bounce cancels itself out, and a detent only counts
+// once the knob settles back at rest (both pins high) after moving 2+ transitions,
+// or after a full 4-transition cycle.
 volatile int encSteps = 0;
 portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
+static const int8_t QDEC[16] = { 0, 1, -1, 0, -1, 0, 0, 1, 1, 0, 0, -1, 0, -1, 1, 0 };  // sign matches v1/v2
 
 void IRAM_ATTR onEncoder() {
-  static uint32_t lastUs = 0;
-  uint32_t now = micros();
-  if (now - lastUs < 1500) return;          // contact bounce
-  lastUs = now;
-  portENTER_CRITICAL_ISR(&encMux);
-  if (digitalRead(PIN_DT)) encSteps--;
-  else                     encSteps++;
-  portEXIT_CRITICAL_ISR(&encMux);
+  static uint8_t state = 0b11;
+  static int8_t accum = 0;
+  uint8_t now = (digitalRead(PIN_CLK) << 1) | digitalRead(PIN_DT);
+  if (now == state) return;
+  accum += QDEC[(state << 2) | now];
+  state = now;
+  int step = 0;
+  if (accum >= 4 || (now == 0b11 && accum >= 2))        step = 1;
+  else if (accum <= -4 || (now == 0b11 && accum <= -2)) step = -1;
+  if (step || now == 0b11) accum = 0;
+  if (step) {
+    portENTER_CRITICAL_ISR(&encMux);
+    encSteps += step;
+    portEXIT_CRITICAL_ISR(&encMux);
+  }
+}
+
+void attachEncoder() {
+  attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(PIN_DT), onEncoder, CHANGE);
+}
+void detachEncoder() {
+  detachInterrupt(digitalPinToInterrupt(PIN_CLK));
+  detachInterrupt(digitalPinToInterrupt(PIN_DT));
 }
 
 // ---- State ----
@@ -153,7 +175,7 @@ void otaEnter() {
   otaMode = true;
   otaInProgress = false;
   otaLastPacketMs = millis();
-  detachInterrupt(digitalPinToInterrupt(PIN_CLK));          // no ISR while flash is busy
+  detachEncoder();                                          // no ISR while flash is busy
   Serial.println("OTA_PENDING -> ota_ready");
   sendMesh(T_AVAIL, "ota_ready");
 }
@@ -164,7 +186,7 @@ void otaExit(const char* result) {
   otaMode = false;
   if (result) sendMesh(T_AVAIL, result);
   encSteps = 0;
-  attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
+  attachEncoder();
 }
 
 void handleOtaPacket(const ota_packet_t& p) {
@@ -312,7 +334,7 @@ void setup() {
   esp_now_register_recv_cb(onDataRecv);
 
   dht.begin();
-  attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
+  attachEncoder();
 
   sendMesh(T_AVAIL, STATUS_JSON);            // registers the knob in the gateway's device list
   lastHeartbeat = millis();
