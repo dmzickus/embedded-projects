@@ -74,6 +74,13 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     echo "$logs"
     outcome="$(grep -E 'OTA (VERIFIED|FAILED|WARNING|failed)|canceled' <<<"$logs" | tail -1 || true)"
     grep -q "OTA VERIFIED: $DEVICE" <<<"$outcome" && { echo "OK: $DEVICE updated"; exit 0; }
+    if grep -q "OTA WARNING: No confirmation from $DEVICE" <<<"$outcome"; then
+      # The gateway (Dec 2026 firmware) checks its 15 s verify window against a millis() value taken
+      # before the stream started, so after any multi-minute stream it gives up instantly. The node's
+      # own ota_ok / ota_fail on its status topic is the real answer (HA's result automation uses it).
+      echo "UNCONFIRMED: stream finished; the gateway didn't wait for $DEVICE's reply. Check its status topic." >&2
+      exit 2
+    fi
     echo "FAILED: $DEVICE did not confirm the update" >&2; exit 1
   fi
 done
