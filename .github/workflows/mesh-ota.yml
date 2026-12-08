@@ -1,11 +1,14 @@
-# Build ESP-NOW mesh firmware and flash it over the air through the apartment gateway.
+# Build ESP-NOW mesh firmware, publish it, and have Home Assistant flash it over the air.
 #
-# Runs when a mesh node's sketch changes on main, or by hand (Actions -> Mesh OTA -> Run workflow).
-# The runner joins the tailnet as tag:ci, which the Tailscale ACL limits to the gateway's port 80.
+# GitHub can't reach the apartment LAN, so the LAN pulls instead:
+#   1. this workflow builds <node>.bin and publishes it as the asset of release "mesh-<node>"
+#   2. it calls an HA webhook (through Nabu Casa) carrying only the node name
+#   3. HA runs tools/ha_meshflash.sh, which downloads the .bin from that release (and nowhere
+#      else) and pushes it through the ESP-NOW gateway. The result lands on MQTT home/ota/status.
 #
-# Repo secrets:   TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET (Tailscale OAuth client, auth_keys scope, tag:ci)
-#                 MESH_GW_USER, MESH_GW_PASS (gateway OTA portal login)
-# Repo variable:  MESH_GW_HOST (gateway Wi-Fi board's LAN IP)
+# Runs when a node's sketch changes on main, or by hand (Actions -> Mesh OTA -> Run workflow).
+# Repo secret: HA_MESH_WEBHOOK (full Nabu Casa webhook URL). Without it, the workflow builds
+# and publishes but doesn't trigger a flash.
 
 name: Mesh OTA
 
@@ -21,9 +24,12 @@ on:
         type: choice
         options: [dylan_light_knob]
       flash:
-        description: Flash after building (off = build only)
+        description: Flash after building (off = build and publish only)
         type: boolean
         default: true
+
+permissions:
+  contents: write          # publish the release asset
 
 concurrency:
   group: mesh-ota          # the gateway can only stream one update at a time
@@ -35,7 +41,7 @@ env:
 jobs:
   ota:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +53,7 @@ jobs:
           NODE="${{ inputs.node || 'dylan_light_knob' }}"
           echo "id=$NODE" >> "$GITHUB_OUTPUT"
           echo "sketch=${SKETCH[$NODE]}" >> "$GITHUB_OUTPUT"
+          echo "version=$(grep -oP '#define FW_VERSION\s+"\K[^"]+' "${SKETCH[$NODE]}/$NODE.ino")" >> "$GITHUB_OUTPUT"
 
       - name: Cache Arduino toolchain
         uses: actions/cache@v4
@@ -69,25 +76,31 @@ jobs:
         run: |
           arduino-cli compile --fqbn esp32:esp32:esp32 --warnings default \
             --output-dir build "${{ steps.node.outputs.sketch }}"
-          ls -l build/*.ino.bin
+          cp "build/${{ steps.node.outputs.id }}.ino.bin" "build/${{ steps.node.outputs.id }}.bin"
+          ls -l build/*.bin
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.node.outputs.id }}-${{ github.sha }}
-          path: build/*.ino.bin
-
-      - name: Join tailnet
-        if: vars.MESH_GW_HOST != '' && (github.event_name == 'push' || inputs.flash)
-        uses: tailscale/github-action@v3
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-
-      - name: Flash over the mesh
-        if: vars.MESH_GW_HOST != '' && (github.event_name == 'push' || inputs.flash)
+      - name: Publish release asset
         env:
-          GW_HOST: ${{ vars.MESH_GW_HOST }}
-          GW_USER: ${{ secrets.MESH_GW_USER }}
-          GW_PASS: ${{ secrets.MESH_GW_PASS }}
-        run: bash tools/meshflash.sh "${{ steps.node.outputs.id }}" build/${{ steps.node.outputs.id }}.ino.bin
+          GH_TOKEN: ${{ github.token }}
+          NODE: ${{ steps.node.outputs.id }}
+          VERSION: ${{ steps.node.outputs.version }}
+        run: |
+          TAG="mesh-$NODE"
+          NOTES="Latest $NODE firmware (v$VERSION) from ${GITHUB_SHA::7}. Rebuilt by the Mesh OTA workflow; Home Assistant downloads it from here."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$NODE v$VERSION" --notes "$NOTES"
+            git tag -f "$TAG" && git push -f origin "refs/tags/$TAG"
+          else
+            gh release create "$TAG" --title "$NODE v$VERSION" --notes "$NOTES" --target "$GITHUB_SHA" --latest=false
+          fi
+          gh release upload "$TAG" "build/$NODE.bin" --clobber
+
+      - name: Ask Home Assistant to flash it
+        if: github.event_name == 'push' || inputs.flash
+        env:
+          HOOK: ${{ secrets.HA_MESH_WEBHOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then echo "HA_MESH_WEBHOOK not set; skipping flash"; exit 0; fi
+          curl -fsS --max-time 30 -X POST -H 'Content-Type: application/json' \
+            -d '{"node":"${{ steps.node.outputs.id }}"}' "$HOOK"
+          echo "HA notified. It flashes within ~60 s; watch home/ota/status or the HA notification."

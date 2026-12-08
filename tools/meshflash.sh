@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # meshflash.sh: push a compiled .bin to one ESP-NOW mesh node through the gateway's OTA web UI.
 #
-#   GW_HOST=192.168.1.x GW_USER=admin GW_PASS=... tools/meshflash.sh <device_id> <firmware.bin>
+#   tools/meshflash.sh <device_id> <firmware.bin>
+#
+# Env (all optional): GW_HOST (else found by sweeping MESH_SUBNET.0/24 and cached),
+# GW_USER / GW_PASS (else mesh_gw_user / mesh_gw_pass from HA's secrets.yaml).
 #
 # Logs in, finds the node's MAC in the gateway's device list, stages the firmware,
 # then waits for the node to check in, take the stream, and report ota_ok.
@@ -10,14 +13,39 @@ set -euo pipefail
 
 DEVICE="${1:?usage: meshflash.sh <device_id> <firmware.bin>}"
 BIN="${2:?usage: meshflash.sh <device_id> <firmware.bin>}"
-: "${GW_HOST:?set GW_HOST}" "${GW_USER:?set GW_USER}" "${GW_PASS:?set GW_PASS}"
 TIMEOUT_S="${TIMEOUT_S:-300}"   # nodes check in at least every 60 s; streaming takes a few minutes
+MESH_SUBNET="${MESH_SUBNET:-192.168.1}"            # /24 to sweep when GW_HOST isn't set
+GW_CACHE="${GW_CACHE:-${TMPDIR:-/tmp}/mesh_gw_host}"
+SECRETS="${SECRETS:-/config/secrets.yaml}"          # HA secrets file, used when GW_USER/GW_PASS aren't set
 
-BASE="http://$GW_HOST"
 JAR="$(mktemp)"; trap 'rm -f "$JAR"' EXIT
 c() { curl -sS --max-time 30 -b "$JAR" -c "$JAR" "$@"; }
 
 [ -s "$BIN" ] || { echo "firmware not found: $BIN" >&2; exit 1; }
+
+# Credentials: env, else mesh_gw_user / mesh_gw_pass from HA's secrets.yaml
+secret() { sed -nE "s/^$1:[[:space:]]*['\"]?([^'\"]*)['\"]?[[:space:]]*$/\1/p" "$SECRETS" 2>/dev/null | head -1; }
+GW_USER="${GW_USER:-$(secret mesh_gw_user)}"
+GW_PASS="${GW_PASS:-$(secret mesh_gw_pass)}"
+[ -n "$GW_USER" ] && [ -n "$GW_PASS" ] || { echo "no gateway login (set GW_USER/GW_PASS or mesh_gw_* in $SECRETS)" >&2; exit 1; }
+
+# Gateway address: env, else the cached one if it still answers, else sweep the subnet
+# for its login page. DHCP can move it, so nothing depends on a reservation.
+is_gw() { curl -s --max-time 2 "http://$1/login" 2>/dev/null | grep -q "ESP-NOW OTA Portal"; }
+if [ -z "${GW_HOST:-}" ]; then
+  cached="$(cat "$GW_CACHE" 2>/dev/null || true)"
+  if [ -n "$cached" ] && is_gw "$cached"; then
+    GW_HOST="$cached"
+  else
+    echo "Looking for the gateway on $MESH_SUBNET.0/24..."
+    export -f is_gw
+    GW_HOST="$(seq 1 254 | xargs -P 64 -I{} bash -c "is_gw $MESH_SUBNET.{} && echo $MESH_SUBNET.{}" | head -1 || true)"
+    [ -n "$GW_HOST" ] || { echo "gateway not found on $MESH_SUBNET.0/24" >&2; exit 1; }
+    echo "$GW_HOST" > "$GW_CACHE"
+  fi
+fi
+echo "Gateway: $GW_HOST"
+BASE="http://$GW_HOST"
 
 # 1. Log in (form post -> session cookie)
 c -o /dev/null --data-urlencode "username=$GW_USER" --data-urlencode "password=$GW_PASS" "$BASE/login"
@@ -31,7 +59,7 @@ echo "Target: $DEVICE ($MAC), $(stat -c %s "$BIN") bytes"
 # 3. Stage the firmware
 CODE="$(c -o /tmp/meshflash_resp -w '%{http_code}' -F "target_mac=$MAC" -F "update=@$BIN;type=application/octet-stream" \
         "$BASE/update?target_mac=$MAC")"
-echo "Gateway: $(cat /tmp/meshflash_resp)"
+echo "Staged: $(cat /tmp/meshflash_resp)"
 [ "$CODE" = 200 ] || exit 1
 
 # 4. Follow /status until the node verifies or the gateway gives up
