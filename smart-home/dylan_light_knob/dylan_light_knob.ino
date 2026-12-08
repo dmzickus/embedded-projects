@@ -18,7 +18,7 @@
 #include <Update.h>
 #include <DHT.h>
 
-#define FW_VERSION  "3.0.1"
+#define FW_VERSION  "3.0.2"
 #define DEVICE_ID   "dylan_light_knob"
 #define ESPNOW_CHAN 6
 
@@ -28,6 +28,7 @@ const char* T_STEP  = "home/lights/esp32/brightness/step";  // signed int, deten
 const char* T_TEMP  = "home/sensors/esp32/dylan/temp";      // degrees F
 const char* T_HUM   = "home/sensors/esp32/dylan/humidity";  // %
 const char* T_AVAIL = "home/lights/esp32/status";           // heartbeat + OTA handshake
+#define STATUS_JSON "{\"status\":\"online\",\"fw\":\"" FW_VERSION "\"}"
 
 // ==== Pins (unchanged) ====
 const int PIN_CLK = 14;
@@ -97,32 +98,26 @@ uint32_t lastStepSend = 0, lastSensor = 0, lastHeartbeat = 0;
 int btnRaw = HIGH, btnStable = HIGH;
 uint32_t btnChanged = 0, btnSince = 0;
 bool btnHoldFired = false;
-uint32_t ledFlashUntil = 0;
 
 // ==========================================================
-// LED: solid = running, quick off-flash = packet sent, fast blink = OTA in progress
+// The onboard blue LED stays off (it lights up the bedroom). The red power LED is
+// wired straight to 3.3 V on the DevKit, so firmware can't turn it off.
 // ==========================================================
-void flashLed() { ledFlashUntil = millis() + 60; }
-
-void updateLed() {
-  uint32_t now = millis();
-  bool on;
-  if (otaMode)                  on = (now / 100) % 2;
-  else if (now < ledFlashUntil) on = false;
-  else                          on = true;
-  digitalWrite(PIN_LED, on ? HIGH : LOW);
-}
 
 // ==========================================================
 // ESP-NOW send / receive
 // ==========================================================
+// ESP-NOW broadcasts have no ACK or retry, and readings were going missing from the
+// bedroom. Each message goes out MESH_REPEATS times with the same msg_id; the
+// gateway's 500 ms (device_id, msg_id) filter keeps exactly one copy.
+const int MESH_REPEATS   = 3;
+const int MESH_REPEAT_MS = 15;
+
 void sendMesh(const char* topic, const char* payload) {
-  // Back-to-back broadcasts get dropped along the mesh (humidity right after
-  // temperature never arrived), so keep sends at least 40 ms apart.
+  // keep separate messages apart too, so a burst doesn't overrun the radio queue
   static uint32_t lastSendMs = 0;
   uint32_t since = millis() - lastSendMs;
   if (lastSendMs && since < 40) delay(40 - since);
-  lastSendMs = millis();
 
   struct_message msg;
   memset(&msg, 0, sizeof(msg));
@@ -131,8 +126,11 @@ void sendMesh(const char* topic, const char* payload) {
   strncpy(msg.payload, payload, sizeof(msg.payload) - 1);
   msg.msg_id = ++msgCounter;
   memcpy(msg.origin_mac, selfMac, 6);
-  esp_now_send(BROADCAST, (uint8_t*)&msg, sizeof(msg));
-  flashLed();
+  for (int i = 0; i < MESH_REPEATS; i++) {
+    if (i) delay(MESH_REPEAT_MS);
+    esp_now_send(BROADCAST, (uint8_t*)&msg, sizeof(msg));
+  }
+  lastSendMs = millis();
 }
 
 // Callback signature changed in Arduino-ESP32 core 3.x; this builds on 2.x and 3.x.
@@ -211,6 +209,13 @@ void handleOtaPacket(const ota_packet_t& p) {
 void serviceOta() {
   ota_packet_t p;
   while (xQueueReceive(otaQueue, &p, 0) == pdTRUE) handleOtaPacket(p);
+  // The gateway only streams after it hears ota_ready; on a lossy link one copy can vanish,
+  // so repeat it every 2 s until START arrives.
+  static uint32_t lastReadyMs = 0;
+  if (otaMode && !otaInProgress && millis() - lastReadyMs > 2000) {
+    lastReadyMs = millis();
+    sendMesh(T_AVAIL, "ota_ready");
+  }
   if (otaMode && millis() - otaLastPacketMs > OTA_TIMEOUT_MS) {
     Serial.println("OTA timed out");
     otaExit(nullptr);
@@ -267,7 +272,7 @@ void handleSensors() {
 void handleHeartbeat() {
   if (millis() - lastHeartbeat < HEARTBEAT_MS) return;
   lastHeartbeat = millis();
-  sendMesh(T_AVAIL, "online");               // also lets a staged OTA start within 60 s
+  sendMesh(T_AVAIL, STATUS_JSON);            // also lets a staged OTA start within 60 s
 }
 
 // ==========================================================
@@ -277,6 +282,7 @@ void setup() {
   pinMode(PIN_DT, INPUT_PULLUP);
   pinMode(PIN_SW, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
   Serial.printf("\nDylan Light Knob v%s (ESP-NOW ch %d)\n", FW_VERSION, ESPNOW_CHAN);
 
   otaQueue = xQueueCreate(24, sizeof(ota_packet_t));
@@ -308,7 +314,7 @@ void setup() {
   dht.begin();
   attachInterrupt(digitalPinToInterrupt(PIN_CLK), onEncoder, FALLING);
 
-  sendMesh(T_AVAIL, "online");               // registers the knob in the gateway's device list
+  sendMesh(T_AVAIL, STATUS_JSON);            // registers the knob in the gateway's device list
   lastHeartbeat = millis();
   lastSensor = millis() - SENSOR_MS + 2000;  // first DHT reading 2 s after boot
 }
@@ -321,6 +327,5 @@ void loop() {
     handleSensors();
     handleHeartbeat();
   }
-  updateLed();
   delay(1);
 }
