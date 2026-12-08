@@ -1,0 +1,93 @@
+# Build ESP-NOW mesh firmware and flash it over the air through the apartment gateway.
+#
+# Runs when a mesh node's sketch changes on main, or by hand (Actions -> Mesh OTA -> Run workflow).
+# The runner joins the tailnet as tag:ci, which the Tailscale ACL limits to the gateway's port 80.
+#
+# Repo secrets:   TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET (Tailscale OAuth client, auth_keys scope, tag:ci)
+#                 MESH_GW_USER, MESH_GW_PASS (gateway OTA portal login)
+# Repo variable:  MESH_GW_HOST (gateway Wi-Fi board's LAN IP)
+
+name: Mesh OTA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - smart-home/dylan_light_knob/**
+  workflow_dispatch:
+    inputs:
+      node:
+        description: Node to build and flash
+        type: choice
+        options: [dylan_light_knob]
+      flash:
+        description: Flash after building (off = build only)
+        type: boolean
+        default: true
+
+concurrency:
+  group: mesh-ota          # the gateway can only stream one update at a time
+  cancel-in-progress: false
+
+env:
+  ESP32_CORE: "2.0.17"     # matches the Arduino IDE install the knob was first flashed with
+
+jobs:
+  ota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick node
+        id: node
+        run: |
+          # Mesh nodes managed here: device_id -> sketch folder
+          declare -A SKETCH=( [dylan_light_knob]=smart-home/dylan_light_knob )
+          NODE="${{ inputs.node || 'dylan_light_knob' }}"
+          echo "id=$NODE" >> "$GITHUB_OUTPUT"
+          echo "sketch=${SKETCH[$NODE]}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Arduino toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE }}-v1
+
+      - name: Install arduino-cli, ESP32 core and libraries
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | BINDIR=/usr/local/bin sh
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@${ESP32_CORE}"
+          arduino-cli lib install "DHT sensor library" "Adafruit Unified Sensor"
+
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32 --warnings default \
+            --output-dir build "${{ steps.node.outputs.sketch }}"
+          ls -l build/*.ino.bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.node.outputs.id }}-${{ github.sha }}
+          path: build/*.ino.bin
+
+      - name: Join tailnet
+        if: vars.MESH_GW_HOST != '' && (github.event_name == 'push' || inputs.flash)
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Flash over the mesh
+        if: vars.MESH_GW_HOST != '' && (github.event_name == 'push' || inputs.flash)
+        env:
+          GW_HOST: ${{ vars.MESH_GW_HOST }}
+          GW_USER: ${{ secrets.MESH_GW_USER }}
+          GW_PASS: ${{ secrets.MESH_GW_PASS }}
+        run: bash tools/meshflash.sh "${{ steps.node.outputs.id }}" build/${{ steps.node.outputs.id }}.ino.bin
